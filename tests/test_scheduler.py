@@ -70,6 +70,34 @@ def test_change_triggers_once_email_on_transition(conn, cfg, monkeypatch):
     assert up2["last_status"] == "changed" and len(sent) == 1
 
 
+@pytest.mark.parametrize("blip", [
+    FetchResult(url="u", status="error", error="timeout"),
+    FetchResult(url="u", status="challenged", code=403, rung=1),
+    FetchResult(url="u", status="blocked", code=429, rung=0),
+])
+def test_transient_failure_does_not_rearm_edge_trigger(conn, cfg, monkeypatch, blip):
+    """in stock -> one failed fetch -> still in stock = ONE email, not two."""
+    w = _ready_watch(conn)
+    sent = _sent(monkeypatch)
+    _fetch_ok(monkeypatch, RESTOCK_HTML)
+    check_once(cfg, conn, w)
+    monkeypatch.setattr(net, "fetch", lambda url: blip)
+    check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    dbmod.clear_host_block(conn, dbmod._host_of(w["url"]))
+    _fetch_ok(monkeypatch, RESTOCK_HTML)
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["last_status"] == "changed" and len(sent) == 1
+
+
+def test_edge_trigger_rearms_after_condition_clears(conn, cfg, monkeypatch):
+    w = _ready_watch(conn)
+    sent = _sent(monkeypatch)
+    for html in (RESTOCK_HTML, STOCK_HTML, RESTOCK_HTML):
+        _fetch_ok(monkeypatch, html)
+        check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert len(sent) == 2                       # sold out in between: a new episode
+
+
 def test_hash_mode_emails_every_change(conn, cfg, monkeypatch):
     w = _ready_watch(conn, spec=HASH_SPEC)
     sent = _sent(monkeypatch)

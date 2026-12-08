@@ -205,6 +205,20 @@ def last_check_status(conn: sqlite3.Connection, watch_id: int) -> str | None:
     return row["status"] if row else None
 
 
+def last_verdict(conn: sqlite3.Connection, watch_id: int) -> str | None:
+    """Status of the most recent check that actually EVALUATED the page
+    ('ok' or 'changed'). The condition edge trigger keys off this, not
+    watches.last_status: an error, challenge, block, outage page or suspect
+    row says nothing about the condition, so it must not re-arm the trigger
+    (scar 2026-12-08 review: in stock -> one timeout -> in stock sent a
+    second "back in stock" email). Onboarding's 'detector fitted' row is an
+    'ok' and deliberately re-arms: a freshly fitted detector reports anew."""
+    row = conn.execute(
+        "SELECT status FROM checks WHERE watch_id=? AND status IN ('ok','changed')"
+        " ORDER BY id DESC LIMIT 1", (watch_id,)).fetchone()
+    return row["status"] if row else None
+
+
 def mark_refitting(conn: sqlite3.Connection, watch_id: int) -> None:
     """Queue an auto re-fit: keeps spec_json (a blind detector beats no
     detector if the re-fit fails) and stamps the cooldown clock."""

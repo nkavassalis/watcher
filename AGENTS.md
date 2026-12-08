@@ -94,8 +94,13 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   (`schema.org/OutOfStock`) are matchable — that's what the graination
   onboarding picked on the live run (2026-11-15, verified).
 - **Edge-triggered email** (condition specs): one email per transition into
-  `changed` (`last_status != 'changed'`), not per poll; hash specs email on
-  every change. Otherwise a restocked page emails daily forever.
+  `changed`, not per poll; hash specs email on every change. Otherwise a
+  restocked page emails daily forever. The edge is measured against
+  `db.last_verdict()` — the last check that actually *evaluated* the page
+  (`ok`/`changed`) — never `watches.last_status`, which errors, challenges,
+  outages and suspect rows also overwrite (scar 2026-12-08 review: in stock →
+  one timeout → in stock re-sent the alert). Onboarding's "detector fitted"
+  `ok` row re-arms it on purpose.
 - **Challenge ≠ block**: a bot challenge is a machine problem — waiting IS
   the retry, so challenged keeps the user interval and counts as ONE attempt
   (rung-1 retry returns as-is). 403/429 without a challenge signature is a

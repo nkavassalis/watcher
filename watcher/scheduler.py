@@ -191,9 +191,13 @@ def check_once(cfg: dict, conn, watch: dict) -> dict:
         return db.get_watch(conn, watch["id"])
 
     # edge-triggered email: condition specs fire once per transition into
-    # "changed"; hash specs fire on every real change.
+    # "changed"; hash specs fire on every real change. The edge is measured
+    # against the last check that evaluated the page (db.last_verdict), NOT
+    # watches.last_status — an intervening error/challenge/outage row would
+    # otherwise re-arm the trigger and re-send the same alert.
     if (ev["status"] == "changed" and watch["notify_email"]
-            and (spec["mode"] == "hash" or watch["last_status"] != "changed")):
+            and (spec["mode"] == "hash"
+                 or db.last_verdict(conn, watch["id"]) != "changed")):
         try:
             mid = notify.notify_change(cfg, watch, detail)
             if mid:
