@@ -242,6 +242,21 @@ def last_verdict(conn: sqlite3.Connection, watch_id: int) -> str | None:
     return row["status"] if row else None
 
 
+def suspect_streak_start(conn: sqlite3.Connection, watch_id: int) -> str | None:
+    """Timestamp of the OLDEST row in the trailing run of 'suspect' checks, or
+    None when the latest check is not a suspect. The two-strike rule needs the
+    first blind sighting's age: two blind checks a second apart (a double-click
+    on check-now) are one observation, not two."""
+    start = None
+    for r in conn.execute(
+            "SELECT status, ts FROM checks WHERE watch_id=? ORDER BY id DESC LIMIT 50",
+            (watch_id,)):
+        if r["status"] != "suspect":
+            break
+        start = r["ts"]
+    return start
+
+
 def mark_refitting(conn: sqlite3.Connection, watch_id: int) -> None:
     """Queue an auto re-fit: keeps spec_json (a blind detector beats no
     detector if the re-fit fails) and stamps the cooldown clock."""

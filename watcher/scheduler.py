@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextlib import contextmanager
 
 from . import db, evaluate, net, notify, onboard
 
@@ -18,6 +19,21 @@ ERROR_RETRY_CAP_MINUTES = 60          # an errored check retries within the hour
 REFIT_COOLDOWN_HOURS = 24             # stale twice within a day -> human, not LLM
 BLIND_STREAK_N = 5                    # consecutive not-seeing checks -> alert
 NOT_CHECKED_GRACE_HOURS = 2           # slack on top of 2x interval before alerting
+STRIKE_GAP_CAP_MINUTES = 60           # 2nd blind strike must come >= min(interval, this) later
+
+# One check of a given watch at a time, process-wide: the web thread's
+# check-now and the scheduler thread both call check_once. Without this, two
+# concurrent checks both saw "not yet changed" and both emailed.
+_watch_locks: dict[int, threading.Lock] = {}
+_watch_locks_guard = threading.Lock()
+
+
+@contextmanager
+def _watch_lock(watch_id: int):
+    with _watch_locks_guard:
+        lock = _watch_locks.setdefault(watch_id, threading.Lock())
+    with lock:
+        yield
 
 
 def _refit_email(cfg: dict, watch: dict, ok: bool, reason: str) -> None:
@@ -127,7 +143,19 @@ def health_pass(cfg: dict, conn) -> None:
 
 def check_once(cfg: dict, conn, watch: dict) -> dict:
     """Run one poll of one watch. THE decision point for pending-vs-error —
-    never fork this logic. Returns the updated watch row."""
+    never fork this logic. Returns the updated watch row.
+
+    Serialized per watch (_watch_lock) and run against a FRESH row read under
+    the lock: a concurrent check may have just changed its state (emailed,
+    queued a re-fit, been paused or deleted)."""
+    with _watch_lock(watch["id"]):
+        fresh = db.get_watch(conn, watch["id"])
+        if fresh is None or fresh["status"] != "ready":
+            return fresh                  # deleted / paused / re-fitting meanwhile
+        return _check_once_locked(cfg, conn, fresh)
+
+
+def _check_once_locked(cfg: dict, conn, watch: dict) -> dict:
     result = net.fetch(watch["url"])
     host = db._host_of(watch["url"])
 
@@ -189,11 +217,17 @@ def check_once(cfg: dict, conn, watch: dict) -> dict:
                             shell=shell)
             db.schedule_next(conn, watch["id"], watch["interval_minutes"])
             return db.get_watch(conn, watch["id"])
-        if db.last_check_status(conn, watch["id"]) == "suspect":
+        # two strikes = two observations: the second only counts once the
+        # first sighting is at least one poll interval old (capped at 1h)
+        first = db.suspect_streak_start(conn, watch["id"])
+        gap_h = min(watch["interval_minutes"], STRIKE_GAP_CAP_MINUTES) / 60
+        if first and first <= db.iso_minus(gap_h):
             return _begin_refit(cfg, conn, watch, rung=result.rung)
         db.record_check(conn, watch["id"], "suspect", rung=result.rung,
-                        detail="no detector needle found on the page (1/2); one "
-                               "more blind poll re-fits the detector",
+                        detail=("no detector needle found on the page (1/2); one "
+                                "more blind poll re-fits the detector") if not first
+                        else ("still blind (1/2) — too soon after the first blind "
+                              "poll to count as a second strike"),
                         matched=json.dumps(ev["matched"]) if ev["matched"] else None,
                         snapshot_hash=ev["snapshot_hash"], shell=shell)
         db.schedule_next(conn, watch["id"], watch["interval_minutes"])
@@ -275,6 +309,10 @@ class Scheduler(threading.Thread):
                                     "onboarding crashed")
             now = db.now_iso()
             for w in db.due_watches(conn, now):
+                # the due list was built before the loop: an earlier watch on
+                # the same host may have just been blocked — honour it now
+                if db.host_blocked(conn, db._host_of(w["url"]), db.now_iso()):
+                    continue
                 try:
                     check_once(cfg, conn, w)
                 except Exception:

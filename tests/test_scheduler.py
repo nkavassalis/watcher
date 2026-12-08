@@ -286,6 +286,14 @@ def _refitting_watch(conn, spec=SPEC, notify_email=1, auto_refit_at=None,
     return dbmod.get_watch(conn, w["id"])
 
 
+def _age_last_check(conn, wid, hours=2):
+    """Backdate the newest check row: the second blind strike only counts
+    once the first sighting is a poll interval old (capped at 1h)."""
+    conn.execute("UPDATE checks SET ts=? WHERE id=(SELECT MAX(id) FROM checks"
+                 " WHERE watch_id=?)", (dbmod.iso_minus(hours), wid))
+    conn.commit()
+
+
 def _llm_ok(monkeypatch):
     calls = {"n": 0}
 
@@ -314,6 +322,7 @@ def test_two_consecutive_blind_polls_queue_refit(conn, cfg, monkeypatch):
     w = _ready_watch(conn)
     _fetch_ok(monkeypatch, BLIND_HTML)
     check_once(cfg, conn, w)
+    _age_last_check(conn, w["id"])
     up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert up["status"] == "refitting" and up["auto_refit_at"] is not None
     assert dbmod.list_checks(conn, w["id"])[0]["status"] == "stale"
@@ -395,6 +404,7 @@ def test_refit_cooldown_bounces_to_human(conn, cfg, monkeypatch):
     w = dbmod.get_watch(conn, w["id"])
     _fetch_ok(monkeypatch, BLIND_HTML)
     check_once(cfg, conn, w)
+    _age_last_check(conn, w["id"])
     up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert up["status"] == "needs_review"
     assert len(sent) == 1 and "again within" in sent[0][1]
@@ -618,6 +628,95 @@ def test_manual_check_refit_is_due_immediately(conn, cfg, monkeypatch):
     dbmod.schedule_next(conn, w["id"], 600)
     _fetch_ok(monkeypatch, BLIND_HTML)
     dbmod.record_check(conn, w["id"], "suspect")
+    _age_last_check(conn, w["id"])
     up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert up["status"] == "refitting"
     assert [x["id"] for x in dbmod.pending_onboarding(conn)] == [w["id"]]
+
+
+
+# ---- strike timing + one check per watch at a time ----------------------------
+
+def test_blind_double_click_is_one_strike(conn, cfg, monkeypatch):
+    """Two blind check-nows a second apart are one observation, not two —
+    no LLM re-fit until the first sighting is a poll interval old."""
+    _no_llm(monkeypatch)
+    w = _ready_watch(conn, iv=1440)
+    _fetch_ok(monkeypatch, BLIND_HTML)
+    for _ in range(3):
+        up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "ready"
+    assert [r["status"] for r in dbmod.list_checks(conn, w["id"])] == ["suspect"] * 3
+    assert "too soon" in up["last_detail"]
+    # the gap is measured from the FIRST sighting of the streak
+    conn.execute("UPDATE checks SET ts=? WHERE id=(SELECT MIN(id) FROM checks"
+                 " WHERE watch_id=?)", (dbmod.iso_minus(1.1), w["id"]))
+    conn.commit()
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "refitting"
+
+
+def test_strike_gap_scales_down_with_short_intervals(conn, cfg, monkeypatch):
+    _no_llm(monkeypatch)
+    w = _ready_watch(conn, iv=5)
+    _fetch_ok(monkeypatch, BLIND_HTML)
+    check_once(cfg, conn, w)
+    _age_last_check(conn, w["id"], hours=6 / 60)          # 6 min > 5-min interval
+    assert check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))["status"] == "refitting"
+
+
+def test_concurrent_checks_send_one_email(conn, cfg, monkeypatch):
+    """check-now (web thread) racing a scheduled check (scheduler thread)."""
+    import threading
+    import time as _time
+    w = _ready_watch(conn)
+    sent = []
+
+    def slow_send(cfg_, subject, body, html=False):     # a real Gmail POST takes ~1 s
+        _time.sleep(0.3)
+        sent.append(subject)
+        return "mid"
+
+    monkeypatch.setattr(notify, "send", slow_send)
+
+    def slow_fetch(url):
+        _time.sleep(0.05)
+        return FetchResult(url=url, status="ok", code=200, text=RESTOCK_HTML, rung=0)
+
+    monkeypatch.setattr(net, "fetch", slow_fetch)
+    path = dbmod.path_of(conn)
+
+    def run():
+        c = dbmod.connect(path)
+        try:
+            check_once(cfg, c, dbmod.get_watch(c, w["id"]))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(sent) == 1
+    assert len(dbmod.list_checks(conn, w["id"])) == 2      # both checks did run
+
+
+def test_check_once_skips_watch_paused_meanwhile(conn, cfg, monkeypatch):
+    w = _ready_watch(conn)
+    _set_watch(conn, w["id"], status="paused")
+    monkeypatch.setattr(net, "fetch", lambda url: (_ for _ in ()).throw(
+        AssertionError("a paused watch must not be fetched")))
+    assert check_once(cfg, conn, w)["status"] == "paused"
+
+
+def test_host_blocked_mid_tick_skips_sibling_watch(conn, cfg, monkeypatch):
+    a = _ready_watch(conn, url="https://mean.example/a")
+    b = _ready_watch(conn, url="https://mean.example/b")
+    dbmod.schedule_next(conn, a["id"], 0)
+    dbmod.schedule_next(conn, b["id"], 0)
+    fetched = []
+    monkeypatch.setattr(net, "fetch", lambda url: fetched.append(url) or FetchResult(
+        url=url, status="blocked", code=429, rung=0))
+    Scheduler(lambda: cfg, dbmod.path_of(conn)).tick_once()
+    assert len(fetched) == 1                    # the sibling waited out the block

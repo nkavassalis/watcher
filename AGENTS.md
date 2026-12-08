@@ -147,6 +147,12 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   onboarding pass picks up like a pending watch. Outage/bot-wall 200s
   (`net.looks_unreal`: <300 chars of non-whitespace content, or an
   outage/interstitial signature in the head) record `unreal` and NEVER count —
+  and two strikes means two *observations*: the second only counts once the
+  first sighting of the trailing suspect run is ≥ min(interval, 60 min) old
+  (`db.suspect_streak_start`; a double-click on check-now used to fire a
+  re-fit). `check_once` is serialized per watch (in-process lock) and works on
+  a fresh row read under the lock, so check-now racing the scheduler can't
+  double-email or double-strike —
   a page outage must not burn the detector or fire an LLM call. The re-fit
   itself refuses to fit a spec to an unreal page ("NEW bot check or outage"
   alert instead), keeps the OLD spec on every failure path, and — Nick's rule
