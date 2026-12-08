@@ -32,14 +32,14 @@ def _refit_email(cfg: dict, watch: dict, ok: bool, reason: str) -> None:
         log.warning("refit alert email failed for watch %s: %s", watch["id"], e)
 
 
-def _begin_refit(cfg: dict, conn, watch: dict) -> dict:
+def _begin_refit(cfg: dict, conn, watch: dict, rung: int | None = None) -> dict:
     """Second consecutive blind poll of a REAL page: the detector is unfit.
     Queue an auto re-fit (old spec kept until the new one validates) — unless
     we just re-fit inside the cooldown, which means the LLM already tried and
     the page is beyond automatic help."""
     last = watch.get("auto_refit_at")
     if last and last > db.iso_minus(REFIT_COOLDOWN_HOURS):
-        db.record_check(conn, watch["id"], "stale",
+        db.record_check(conn, watch["id"], "stale", rung=rung, shell=0,
                         detail=f"blind again within {REFIT_COOLDOWN_HOURS}h of the "
                                "last auto-refit; needs review")
         updated = db.set_spec(conn, watch["id"], watch["spec_json"], "needs_review",
@@ -50,7 +50,7 @@ def _begin_refit(cfg: dict, conn, watch: dict) -> dict:
                      "keeping up; review the watch in the UI")
         db.mark_health(conn, watch["id"], "needs_review")   # already emailed
         return updated
-    db.record_check(conn, watch["id"], "stale",
+    db.record_check(conn, watch["id"], "stale", rung=rung, shell=0,
                     detail="detector blind — no needle found on two consecutive "
                            "polls; auto-refit queued")
     db.mark_refitting(conn, watch["id"])
@@ -173,20 +173,26 @@ def check_once(cfg: dict, conn, watch: dict) -> dict:
     # auto re-fit. Pages that look like an outage or a soft bot wall (200
     # interstitial) are recorded as 'unreal' and never count — an outage must
     # not burn the detector or fire an LLM call.
+    shell = int(result.shell)
     if ev["status"] == "ok" and ev.get("blind"):
-        if net.looks_unreal(result.code, result.text):
+        # a JS skeleton (browser rung unavailable) is not the page either:
+        # fitting a new detector to it would be fitting to nothing
+        if result.shell or net.looks_unreal(result.code, result.text):
+            why = ("page is a JavaScript skeleton and the rendering browser is "
+                   "unavailable" if result.shell else
+                   "page looks like an outage/bot-wall (HTTP 200 interstitial)")
             db.record_check(conn, watch["id"], "unreal", rung=result.rung,
-                            detail="page looks like an outage/bot-wall (HTTP 200 "
-                                   "interstitial); not counted against the detector")
+                            detail=why + "; not counted against the detector",
+                            shell=shell)
             db.schedule_next(conn, watch["id"], watch["interval_minutes"])
             return db.get_watch(conn, watch["id"])
         if db.last_check_status(conn, watch["id"]) == "suspect":
-            return _begin_refit(cfg, conn, watch)
+            return _begin_refit(cfg, conn, watch, rung=result.rung)
         db.record_check(conn, watch["id"], "suspect", rung=result.rung,
                         detail="no detector needle found on the page (1/2); one "
                                "more blind poll re-fits the detector",
                         matched=json.dumps(ev["matched"]) if ev["matched"] else None,
-                        snapshot_hash=ev["snapshot_hash"])
+                        snapshot_hash=ev["snapshot_hash"], shell=shell)
         db.schedule_next(conn, watch["id"], watch["interval_minutes"])
         return db.get_watch(conn, watch["id"])
 
@@ -210,7 +216,7 @@ def check_once(cfg: dict, conn, watch: dict) -> dict:
         conn, watch["id"], ev["status"], rung=result.rung, detail=detail,
         matched=json.dumps(ev["matched"]) if ev["matched"] else None,
         snapshot_hash=ev["snapshot_hash"], baseline_hash=ev["baseline_hash"],
-        shell=int(result.shell))
+        shell=shell)
     db.schedule_next(conn, watch["id"], watch["interval_minutes"])
     return db.get_watch(conn, watch["id"])
 

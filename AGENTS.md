@@ -163,7 +163,13 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   chars but < 300 chars of visible text = a client-side-rendered shell →
   `fetch_http` reports `needs_browser`, the ladder climbs to the browser
   rungs, and the caller falls back to the shell result (honest rung in the
-  checks table) when the browser is disabled/unavailable/cooldown. Distinct
+  checks table) when the browser is disabled/unavailable/cooldown **or
+  errors**. A skeleton is never judged as the page: a blind verdict on a
+  shell records `unreal` (never a staleness strike — it used to drive an LLM
+  re-fit fitted to the skeleton), onboarding and re-fits refuse to fit to
+  one, and every evaluated row records `shell=` so `shell_only` fires for
+  condition watches too. A browser-rendered page is re-checked with
+  `looks_shell`. Distinct
   from `looks_unreal` (tiny HTML or outage/bot-wall signatures), which is
   about not counting garbage against a detector.
 - **Watch health watchdog (the watchdog's mouth).** Every state in which a

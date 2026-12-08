@@ -23,7 +23,7 @@ import time
 from playwright.sync_api import sync_playwright
 
 from . import llm
-from .net import FetchResult, _cookies_for, host_of
+from .net import FetchResult, _cookies_for, host_of, looks_shell
 
 MODAL_PATTERNS = [
     r"accept( all )?cookies", r"^i agree$", r"got it", r"continue as guest",
@@ -241,7 +241,7 @@ def fetch_browser(url: str, cfg: dict, jar: dict, intent: str | None = None,
                         pass
                     ctx.close()
                     return FetchResult(url=url, status="ok", code=200, text=content,
-                                       rung=rung)
+                                       rung=rung, shell=looks_shell(content))
                 except Exception as e:
                     last_err = f"browser error: {e}"
                     try:

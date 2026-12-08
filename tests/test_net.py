@@ -234,3 +234,43 @@ def test_allow_rescue_is_thread_local():
         t.join()
         assert net.rescue_allowed()
     assert out == [False] and not net.rescue_allowed()
+
+
+
+def test_js_shell_falls_back_when_browser_errors(patch_get, monkeypatch):
+    """Browser installed but failing (no chromium binary, crash): the http
+    skeleton is returned flagged as a shell instead of an error row."""
+    import sys
+    import types
+
+    import watcher
+    fake_browser = types.SimpleNamespace(
+        fetch_browser=lambda url, cfg, jar, intent=None, **kw: net.FetchResult(
+            url=url, status="error", error="launch failed"))
+    monkeypatch.setitem(sys.modules, "watcher.browser", fake_browser)
+    monkeypatch.setattr(watcher, "browser", fake_browser, raising=False)
+    _browser_on()
+    patch_get["queue"] = [FakeResp(200, SHELL_HTML)]
+    res = net.fetch("https://cp.example/track")
+    assert res.status == "ok" and res.shell and res.rung == 0
+
+
+def test_challenge_browser_error_stays_an_error(patch_get, monkeypatch):
+    import sys
+    import types
+
+    import watcher
+    fake_browser = types.SimpleNamespace(
+        fetch_browser=lambda url, cfg, jar, intent=None, **kw: net.FetchResult(
+            url=url, status="error", error="launch failed"))
+    monkeypatch.setitem(sys.modules, "watcher.browser", fake_browser)
+    monkeypatch.setattr(watcher, "browser", fake_browser, raising=False)
+    _browser_on()
+    patch_get["queue"] = [CHALLENGE, CHALLENGE]
+    assert net.fetch("https://cf.example/p").status == "error"
+
+
+def test_reset_for_tests_clears_config():
+    net.configure({"fetch": {"timeout_seconds": 1}})
+    net.reset_for_tests()
+    assert net._cfg == {}

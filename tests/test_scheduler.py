@@ -516,3 +516,65 @@ def test_refit_failure_does_not_double_email(conn, cfg, monkeypatch):
     assert len(sent) == 1 and "FAILED" in sent[0][0]
     health_pass(cfg, conn)
     assert len(sent) == 1
+
+
+
+# ---- JS skeletons are never judged as "the page" ------------------------------
+
+SHELL_PAGE = ("<html><head>" + "<script>var app=function(){return 1};</script>" * 40
+              + "</head><body><div id='app'></div></body></html>")
+
+
+def _fetch_shell(monkeypatch):
+    monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
+        url=url, status="ok", code=200, text=SHELL_PAGE, rung=0, shell=True))
+
+
+def test_shell_never_counts_toward_staleness(conn, cfg, monkeypatch):
+    """A JS skeleton has no needles; with no browser that must not burn the
+    detector and fire an LLM re-fit against the skeleton."""
+    _no_llm(monkeypatch)
+    w = _ready_watch(conn)
+    _fetch_shell(monkeypatch)
+    for _ in range(3):
+        up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "ready" and up["last_shell"] == 1
+    assert {r["status"] for r in dbmod.list_checks(conn, w["id"])} == {"unreal"}
+
+
+def test_shell_only_alert_fires_for_condition_watch(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    _fetch_shell(monkeypatch)
+    check_once(cfg, conn, w)
+    health_pass(cfg, conn)
+    assert len(sent) == 1 and "JavaScript shell" in sent[0][0]
+
+
+def test_suspect_row_records_shell_flag_cleared(conn, cfg, monkeypatch):
+    w = _ready_watch(conn)
+    dbmod.record_check(conn, w["id"], "ok", shell=1)
+    _fetch_ok(monkeypatch, BLIND_HTML)                  # a real (rendered) blind page
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert dbmod.list_checks(conn, w["id"])[0]["status"] == "suspect"
+    assert up["last_shell"] == 0
+
+
+def test_onboarding_refuses_shell(conn, cfg, monkeypatch):
+    from watcher import onboard
+    _no_llm(monkeypatch)
+    w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
+    _fetch_shell(monkeypatch)
+    up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "needs_review" and "JavaScript" in up["onboard_error"]
+
+
+def test_refit_refuses_shell_and_keeps_spec(conn, cfg, monkeypatch):
+    from watcher import onboard
+    _no_llm(monkeypatch)
+    sent = _sent(monkeypatch)
+    w = _refitting_watch(conn)
+    _fetch_shell(monkeypatch)
+    up = onboard.onboard(cfg, conn, w)
+    assert up["status"] == "needs_review" and up["spec_json"] == w["spec_json"]
+    assert len(sent) == 1 and "FAILED" in sent[0][0]

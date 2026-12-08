@@ -62,6 +62,7 @@ def configure(cfg: dict) -> None:
 
 
 def reset_for_tests() -> None:
+    global _cfg
     _jar.clear()
     _last_browser_launch.clear()
     _cfg = {}
@@ -272,4 +273,9 @@ def fetch(url: str) -> FetchResult:
     if now - _last_browser_launch.get(host, -1e9) < cooldown:
         return result                      # rung-2 cooldown: a stuck site can't fork a browser per second
     _last_browser_launch[host] = now
-    return browser.fetch_browser(url, _cfg, _jar, allow_rescue=rescue_allowed())
+    rendered = browser.fetch_browser(url, _cfg, _jar, allow_rescue=rescue_allowed())
+    if not rendered.ok and result.ok:
+        # the browser failed on a JS shell: the http skeleton (flagged shell)
+        # still beats an error row — the health watchdog speaks up about it
+        return result
+    return rendered

@@ -150,6 +150,17 @@ def onboard(cfg: dict, conn, watch: dict) -> dict:
             "the page appears to be DOWN or behind a NEW bot check (HTTP 200 "
             "interstitial) — refusing to fit a detector to it; the watch is "
             "paused for review")
+    if result.shell:
+        # the browser rung was disabled/missing/in cooldown, so all we have is
+        # the empty JavaScript skeleton: a detector fitted to it watches nothing
+        dbmod.record_check(conn, watch["id"], "unreal", rung=result.rung, shell=1,
+                           detail="onboard fetch got only a JavaScript skeleton")
+        reason = ("the page is rendered by JavaScript and the rendering browser "
+                  "is unavailable (disabled, not installed, or in cooldown) — "
+                  "refusing to fit a detector to an empty skeleton")
+        if refit:
+            return _fail_refit(cfg, conn, watch, reason)
+        return dbmod.set_spec(conn, watch["id"], None, "needs_review", reason)
     spec, suggested_name, err = build_spec(cfg, watch["url"], watch["intent"], result.text)
     if err:
         if refit:
