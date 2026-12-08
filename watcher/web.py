@@ -12,7 +12,7 @@ from flask import Flask, jsonify, render_template, request
 from . import config as configmod
 from . import db as dbmod
 from . import net
-from .scheduler import Scheduler, check_once
+from .scheduler import HealthMonitor, Scheduler, check_once
 
 APP_VERSION = "0.1.0"
 
@@ -40,10 +40,16 @@ def create_app(db_path: str, config_path: str | None = None,
     dbmod.init_db(conn())
 
     sched: Scheduler | None = None
+    monitor: HealthMonitor | None = None
     if start_scheduler:
         sched = Scheduler(lambda: app.config["CFG"], db_path)
         sched.start()
+        monitor = HealthMonitor(
+            lambda: app.config["CFG"], db_path, sched,
+            app.config["CFG"]["scheduler"].get("health_seconds", 60))
+        monitor.start()
     app.config["SCHEDULER"] = sched
+    app.config["HEALTH_MONITOR"] = monitor
 
     # ---- input hygiene ---------------------------------------------------
     def _body() -> dict | None:

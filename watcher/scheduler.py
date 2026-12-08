@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from contextlib import contextmanager
 
 from . import db, evaluate, net, notify, onboard
@@ -19,6 +20,7 @@ ERROR_RETRY_CAP_MINUTES = 60          # an errored check retries within the hour
 REFIT_COOLDOWN_HOURS = 24             # stale twice within a day -> human, not LLM
 BLIND_STREAK_N = 5                    # consecutive not-seeing checks -> alert
 NOT_CHECKED_GRACE_HOURS = 2           # slack on top of 2x interval before alerting
+ONBOARD_PER_TICK = 1                  # one LLM onboarding per tick: polls never starve
 STRIKE_GAP_CAP_MINUTES = 60           # 2nd blind strike must come >= min(interval, this) later
 
 # One check of a given watch at a time, process-wide: the web thread's
@@ -59,12 +61,12 @@ def _begin_refit(cfg: dict, conn, watch: dict, rung: int | None = None) -> dict:
                         detail=f"blind again within {REFIT_COOLDOWN_HOURS}h of the "
                                "last auto-refit; needs review")
         updated = db.set_spec(conn, watch["id"], watch["spec_json"], "needs_review",
-                              "detector keeps going blind after auto-refit")
+                              "detector keeps going blind after auto-refit",
+                              health="needs_review")        # this email is the alert
         _refit_email(cfg, watch, False,
                      f"the detector went blind again within {REFIT_COOLDOWN_HOURS} "
                      "hours of the last auto-refit — the automatic re-fit is not "
                      "keeping up; review the watch in the UI")
-        db.mark_health(conn, watch["id"], "needs_review")   # already emailed
         return updated
     db.record_check(conn, watch["id"], "stale", rung=rung, shell=0,
                     detail="detector blind — no needle found on two consecutive "
@@ -128,12 +130,14 @@ def health_pass(cfg: dict, conn) -> None:
         ailment = _health_ailment(conn, w, db.now_iso())
         if ailment is None:
             if w["health_alert_kind"]:
-                db.mark_health(conn, w["id"], None)      # recovered: re-arm
+                db.mark_health(conn, w["id"], None,       # recovered: re-arm
+                               expect=w["health_alert_kind"])
             continue
         kind, reason = ailment
         if w["health_alert_kind"] == kind:
             continue                                      # this episode already told
-        db.mark_health(conn, w["id"], kind)
+        if not db.mark_health(conn, w["id"], kind, expect=w["health_alert_kind"]):
+            continue                                      # changed under us: next pass decides
         try:
             notify.notify_health(cfg, w, kind, reason)
         except notify.NotifyError as e:
@@ -275,7 +279,11 @@ def _check_once_locked(cfg: dict, conn, watch: dict) -> dict:
 
 
 class Scheduler(threading.Thread):
-    """Daemon loop. stop() is graceful; exceptions never kill the thread."""
+    """Daemon loop. stop() is graceful; exceptions never kill the thread.
+
+    Exposes a heartbeat (tick_started / last_tick_done, monotonic seconds) so
+    the separate HealthMonitor thread can tell when a tick has hung — the
+    watchdog no longer lives inside the loop it is supposed to watch."""
 
     def __init__(self, get_cfg, db_path: str, tick_seconds: float | None = None):
         super().__init__(daemon=True, name="watcher-scheduler")
@@ -284,16 +292,26 @@ class Scheduler(threading.Thread):
         self._tick = tick_seconds
         self._stop = threading.Event()
         self._ticks = 0
+        self.tick_started: float | None = None
+        self.last_tick_done: float | None = None
 
     def stop(self) -> None:
         self._stop.set()
 
+    @property
+    def stopped(self) -> bool:
+        return self._stop.is_set()
+
     def run(self) -> None:
         while not self._stop.is_set():
+            self.tick_started = time.monotonic()
             try:
                 self.tick_once()
             except Exception:
                 log.exception("scheduler tick failed")
+            finally:
+                self.tick_started = None
+                self.last_tick_done = time.monotonic()
             tick = self._tick or self._get_cfg()["scheduler"]["tick_seconds"]
             self._stop.wait(max(1, tick))
         log.info("scheduler stopped")
@@ -303,26 +321,8 @@ class Scheduler(threading.Thread):
         net.configure(cfg)
         conn = db.connect(self._db_path)
         try:
-            for w in db.pending_onboarding(conn):
-                try:
-                    updated = onboard.onboard(cfg, conn, w)
-                    if updated and updated["status"] == "ready":
-                        db.schedule_next(conn, w["id"], w["interval_minutes"])
-                except Exception:
-                    log.exception("onboarding failed for watch %s", w["id"])
-                    if w["status"] == "refitting":
-                        # an auto re-fit crashed: keep the old spec, alert,
-                        # and hand it to a human — never silently drop back
-                        db.set_spec(conn, w["id"], w["spec_json"], "needs_review",
-                                    "auto-refit crashed")
-                        _refit_email(cfg, w, False,
-                                     "the automatic re-fit crashed (see server log); "
-                                     "the old detector was kept and the watch is "
-                                     "paused for review")
-                        db.mark_health(conn, w["id"], "needs_review")  # already emailed
-                    else:
-                        db.set_spec(conn, w["id"], None, "needs_review",
-                                    "onboarding crashed")
+            # polls first: a slow onboarding (LLM minutes) must never delay
+            # the due checks of every other watch
             now = db.now_iso()
             for w in db.due_watches(conn, now):
                 # the due list was built before the loop: an earlier watch on
@@ -336,9 +336,88 @@ class Scheduler(threading.Thread):
                     db.record_check(conn, w["id"], "error", detail="check crashed")
                     db.schedule_next(conn, w["id"],
                                      min(w["interval_minutes"], ERROR_RETRY_CAP_MINUTES))
+            for w in db.pending_onboarding(conn)[:ONBOARD_PER_TICK]:
+                try:
+                    updated = onboard.onboard(cfg, conn, w)
+                    if updated and updated["status"] == "ready":
+                        db.schedule_next(conn, w["id"], w["interval_minutes"])
+                except Exception:
+                    log.exception("onboarding failed for watch %s", w["id"])
+                    if w["status"] == "refitting":
+                        # an auto re-fit crashed: keep the old spec, alert,
+                        # and hand it to a human — never silently drop back
+                        db.set_spec(conn, w["id"], w["spec_json"], "needs_review",
+                                    "auto-refit crashed",
+                                    health="needs_review")  # this email is the alert
+                        _refit_email(cfg, w, False,
+                                     "the automatic re-fit crashed (see server log); "
+                                     "the old detector was kept and the watch is "
+                                     "paused for review")
+                    else:
+                        db.set_spec(conn, w["id"], None, "needs_review",
+                                    "onboarding crashed")
             self._ticks += 1
             if self._ticks % 100 == 1:
                 db.prune_checks(conn)
+        finally:
+            conn.close()
+
+
+class HealthMonitor(threading.Thread):
+    """The watchdog, on its own thread with its own connection: runs
+    health_pass and watches the scheduler's heartbeat. It used to run at the
+    end of the scheduler tick, so a hung tick (a stuck fetch, LLM, browser)
+    silenced exactly the alarms meant to report it."""
+
+    def __init__(self, get_cfg, db_path: str, scheduler: Scheduler | None,
+                 interval_seconds: float = 60):
+        super().__init__(daemon=True, name="watcher-health")
+        self._get_cfg = get_cfg
+        self._db_path = db_path
+        self._sched = scheduler
+        self._interval = interval_seconds
+        self._stop = threading.Event()
+        self._stall_alerted = False
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.tick_once()
+            except Exception:
+                log.exception("health monitor tick failed")
+            self._stop.wait(max(1, self._interval))
+
+    def scheduler_ailment(self, cfg: dict) -> str | None:
+        s = self._sched
+        if s is None:
+            return None
+        if not s.is_alive() and not s.stopped:
+            return "the scheduler thread has died — no watch is being checked"
+        started = s.tick_started
+        limit = cfg["scheduler"].get("stall_minutes", 45) * 60
+        if started is not None and time.monotonic() - started > limit:
+            return (f"a scheduler tick has been running for "
+                    f"{(time.monotonic() - started) / 60:.0f} min — something is "
+                    "hung (fetch, browser or LLM); no watch is being checked")
+        return None
+
+    def tick_once(self) -> None:
+        cfg = self._get_cfg()
+        conn = db.connect(self._db_path)
+        try:
             health_pass(cfg, conn)
         finally:
             conn.close()
+        ailment = self.scheduler_ailment(cfg)
+        if ailment is None:
+            self._stall_alerted = False                  # recovered: re-arm
+        elif not self._stall_alerted:
+            self._stall_alerted = True
+            log.error("scheduler unhealthy: %s", ailment)
+            try:
+                notify.notify_scheduler(cfg, ailment)
+            except notify.NotifyError as e:
+                log.warning("scheduler stall email failed: %s", e)

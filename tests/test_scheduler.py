@@ -10,7 +10,7 @@ from conftest import inert_cfg
 from watcher import db as dbmod
 from watcher import llm, net, notify
 from watcher.net import FetchResult
-from watcher.scheduler import Scheduler, check_once, health_pass
+from watcher.scheduler import HealthMonitor, Scheduler, check_once, health_pass
 
 STOCK_HTML = "<html><body><p>Out of stock</p></body></html>"
 RESTOCK_HTML = "<html><body><p>In stock — add to cart</p></body></html>"
@@ -754,3 +754,114 @@ def test_hash_watch_ignores_outage_and_shell_pages(conn, cfg, monkeypatch, bad):
     _fetch_ok(monkeypatch, _page("version 1"))
     up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert up["last_status"] == "ok" and sent == []
+
+
+
+# ---- the watchdog lives outside the loop it watches -----------------------------
+
+class _FakeSched:
+    def __init__(self, alive=True, stopped=False, tick_started=None):
+        self._alive, self.stopped, self.tick_started = alive, stopped, tick_started
+
+    def is_alive(self):
+        return self._alive
+
+
+def test_health_monitor_runs_health_pass_without_scheduler(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    dbmod.set_spec(conn, w["id"], None, "needs_review", "cross-check failed")
+    HealthMonitor(lambda: cfg, dbmod.path_of(conn), None).tick_once()
+    assert len(sent) == 1 and "needs your review" in sent[0][0]
+
+
+def test_scheduler_tick_no_longer_runs_health(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    dbmod.set_spec(conn, w["id"], None, "needs_review", "x")
+    Scheduler(lambda: cfg, dbmod.path_of(conn)).tick_once()
+    assert sent == []
+
+
+def test_health_monitor_alerts_once_on_hung_tick_and_rearms(conn, cfg, monkeypatch):
+    import time as _time
+    sent = _sent(monkeypatch)
+    sched = _FakeSched(tick_started=_time.monotonic() - 3600)
+    mon = HealthMonitor(lambda: cfg, dbmod.path_of(conn), sched)
+    mon.tick_once()
+    mon.tick_once()
+    assert len(sent) == 1 and "scheduler is stuck" in sent[0][0]
+    assert "running for 60 min" in sent[0][1]
+    sched.tick_started = None                           # the tick finished
+    mon.tick_once()
+    sched.tick_started = _time.monotonic() - 3600       # hangs again: new episode
+    mon.tick_once()
+    assert len(sent) == 2
+
+
+def test_health_monitor_alerts_on_dead_scheduler(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    HealthMonitor(lambda: cfg, dbmod.path_of(conn), _FakeSched(alive=False)).tick_once()
+    assert len(sent) == 1 and "died" in sent[0][1]
+    sent.clear()                                        # a deliberate stop is silent
+    HealthMonitor(lambda: cfg, dbmod.path_of(conn),
+                  _FakeSched(alive=False, stopped=True)).tick_once()
+    assert sent == []
+
+
+def test_tick_polls_first_and_onboards_one_per_tick(conn, cfg, monkeypatch):
+    import watcher.scheduler as schedmod
+    p1 = dbmod.create_watch(conn, "https://a.example/1", "i", 1440, 0)
+    p2 = dbmod.create_watch(conn, "https://a.example/2", "i", 1440, 0)
+    due = _ready_watch(conn, url="https://b.example/p")
+    dbmod.schedule_next(conn, due["id"], 0)
+    order = []
+    monkeypatch.setattr(net, "fetch", lambda url: order.append(("check", url))
+                        or FetchResult(url=url, status="ok", code=200,
+                                       text=STOCK_HTML, rung=0))
+
+    def fake_onboard(cfg_, conn_, w):
+        order.append(("onboard", w["id"]))
+        return dbmod.set_spec(conn_, w["id"], json.dumps(SPEC), "ready")
+
+    monkeypatch.setattr(schedmod.onboard, "onboard", fake_onboard)
+    s = Scheduler(lambda: cfg, dbmod.path_of(conn))
+    s.tick_once()
+    assert order == [("check", due["url"]), ("onboard", p1["id"])]
+    s.tick_once()
+    assert ("onboard", p2["id"]) in order
+
+
+def test_set_spec_health_marker_is_atomic(conn):
+    w = _ready_watch(conn)
+    up = dbmod.set_spec(conn, w["id"], w["spec_json"], "needs_review", "x",
+                        health="needs_review")
+    assert up["status"] == "needs_review" and up["health_alert_kind"] == "needs_review"
+    up = dbmod.set_spec(conn, w["id"], w["spec_json"], "ready")
+    assert up["health_alert_kind"] == "needs_review"     # untouched when not passed
+
+
+
+def test_health_pass_never_clears_a_marker_it_did_not_see(conn, cfg, monkeypatch):
+    """Snapshot race: the scheduler marks needs_review (already emailed)
+    after the monitor listed the watch as healthy — the monitor must not
+    erase that marker, or the next pass emails the same episode again."""
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    _set_watch(conn, w["id"], last_check_at=dbmod.now_iso())
+    real_list = dbmod.list_watches
+
+    def racing_list(c):
+        rows = real_list(c)                  # snapshot: ready, healthy
+        dbmod.set_spec(conn, w["id"], w["spec_json"], "needs_review", "refit failed",
+                       health="needs_review")
+        for r in rows:
+            r["health_alert_kind"] = "blind_streak"   # what the snapshot believed
+        return rows
+
+    monkeypatch.setattr(dbmod, "list_watches", racing_list)
+    health_pass(cfg, conn)
+    monkeypatch.setattr(dbmod, "list_watches", real_list)
+    assert dbmod.get_watch(conn, w["id"])["health_alert_kind"] == "needs_review"
+    health_pass(cfg, conn)
+    assert sent == []

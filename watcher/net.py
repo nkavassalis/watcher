@@ -118,14 +118,40 @@ def _headers(extra: dict | None = None) -> dict:
     return h
 
 
+def _read_body(resp, deadline: float, max_bytes: int) -> None:
+    """Download a streamed body against a TOTAL wall-clock deadline. requests'
+    timeout bounds each socket read, so a server trickling a byte every few
+    seconds could hold the scheduler thread forever. Fakes in tests are not
+    requests.Response objects and skip this (their .text is already there)."""
+    if not isinstance(resp, requests.Response):
+        return
+    chunks, size = [], 0
+    try:
+        for chunk in resp.iter_content(65536):
+            chunks.append(chunk)
+            size += len(chunk)
+            if time.monotonic() > deadline:
+                raise requests.Timeout("page download exceeded the total deadline")
+            if size > max_bytes:
+                raise requests.RequestException(f"page larger than {max_bytes} bytes")
+    finally:
+        resp.close()
+    resp._content = b"".join(chunks)      # .text/.content now read from memory
+    resp._content_consumed = True
+
+
 def _http_get(url: str, headers: dict, timeout: float):
     """One requests.get with the host's cookies attached (the seam for tests)."""
     host = host_of(url)
-    kw: dict = {"headers": headers, "timeout": timeout, "allow_redirects": True}
+    fcfg = _cfg.get("fetch", {})
+    deadline = time.monotonic() + fcfg.get("total_timeout_seconds", 60)
+    kw: dict = {"headers": headers, "timeout": timeout, "allow_redirects": True,
+                "stream": True}
     ck = _cookies_for(host)
     if ck:
         kw["cookies"] = ck
     resp = requests.get(url, **kw)
+    _read_body(resp, deadline, fcfg.get("max_bytes", 10_000_000))
     _store_cookies(host, resp)
     return resp
 

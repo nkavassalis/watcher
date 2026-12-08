@@ -34,7 +34,9 @@ watcher/llm.py          OpenAI-compatible chat client (urllib only); JSON extrac
 watcher/evaluate.py     spec validation + deterministic evaluation (imports NO llm)
 watcher/onboard.py      URL+intent -> spec, with the current_met cross-check
 watcher/notify.py       Gmail send, sparky-style (stored OAuth, no SDK)
-watcher/scheduler.py    in-process thread: onboarding + due checks; check_once()
+watcher/scheduler.py    in-process threads: Scheduler (due checks, then <=1
+                        onboarding per tick; check_once()) + HealthMonitor
+                        (health_pass + scheduler-heartbeat stall alarm)
 watcher/web.py          Flask factory, thin routes, input hygiene, JSON-only errors
 watcher/templates/      one template; watcher/static/ one JS + one CSS
 tests/                  hermetic tier + `-m ui` Playwright tier
@@ -66,12 +68,13 @@ bind, `/api/health` ok, graination watch onboarded + polled.
 ## How to run the tests
 
 ```bash
-.venv/bin/python -m pytest              # hermetic tier: 138 pass, 1 skip (theme)
+.venv/bin/python -m pytest              # hermetic tier: 186 pass, 1 skip (theme)
 .venv/bin/python -m pytest -m ui        # browser tier: 8 pass; needs port 8177 free
 .venv/bin/ruff check .                  # clean
 ```
 
-Current state (2026-12-08): 138 hermetic + 8 browser tests, all passing on
+Current state (2026-12-08, after the 9-PR review fix stack): 186 hermetic +
+8 browser tests, all passing on
 Python 3.12.3 / Flask 3.1 / Playwright 1.63 (pinned). The ui tier boots the
 real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 — no third party is contacted by either tier.
@@ -187,7 +190,14 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   about not counting garbage against a detector.
 - **Watch health watchdog (the watchdog's mouth).** Every state in which a
   watch *cannot possibly fire* emails exactly once per episode —
-  `health_pass()` runs every scheduler tick, is deterministic/LLM-free, and
+  `health_pass()` runs on its OWN thread (`HealthMonitor`, every
+  `scheduler.health_seconds`, own connection), NOT inside the scheduler tick
+  (review 2026-12-08: a hung tick silenced the alarms meant to report it). The
+  monitor also watches the scheduler heartbeat and emails once if a tick runs
+  longer than `scheduler.stall_minutes` (45) or the thread dies. Marker writes
+  are compare-and-set (`mark_health(expect=)`) and the "already emailed"
+  marker is written in the same statement as the status (`set_spec(health=)`)
+  because two threads now touch it. It is deterministic/LLM-free, and
   edge-triggers via `watches.health_alert_kind` (re-arms when the watch
   recovers; re-fires on the next episode). Ailments: `needs_review` (any
   path that lands it there — onboarding failure included; scar 2026-12-08:
@@ -227,7 +237,11 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
    `test_db.py`, `test_scheduler.py`
 8. `evaluate.py` must never import `llm` or `browser`. (review — the token
    discipline test is the mechanical backstop)
-9. One SQLite connection per thread; the scheduler opens its own. (review)
+9. One SQLite connection per thread; the scheduler and the health monitor
+   each open their own. (review)
+   Fetches have a TOTAL download deadline (`fetch.total_timeout_seconds`, 60)
+   and a size cap (`fetch.max_bytes`): requests' timeout is per read, so a
+   trickling server could hold a tick forever. `test_trickling_server_hits_total_deadline`
 10. Frontend contract: every `$()` id in app.js exists in the template; every
     `data-act` has a handler; overlays ship hidden; innerHTML only with
     `esc()`. `test_ui_contract.py` — wire it, never weaken it.

@@ -274,3 +274,58 @@ def test_reset_for_tests_clears_config():
     net.configure({"fetch": {"timeout_seconds": 1}})
     net.reset_for_tests()
     assert net._cfg == {}
+
+
+
+class _SlowRaw:
+    """A server trickling 10 bytes per read, forever."""
+    def __init__(self, delay):
+        self.delay = delay
+
+    def read(self, n=-1, **kw):
+        import time as _t
+        _t.sleep(self.delay)
+        return b"x" * 10
+
+    def close(self):
+        pass
+
+
+def _real_response(raw, status=200):
+    import requests
+    r = requests.Response()
+    r.status_code = status
+    r.raw = raw
+    r.headers["content-type"] = "text/html; charset=utf-8"
+    r.encoding = "utf-8"
+    return r
+
+
+def test_trickling_server_hits_total_deadline(monkeypatch):
+    """requests' timeout is per read; a trickle must still end."""
+    net.reset_for_tests()
+    net.configure({"fetch": {"total_timeout_seconds": 0.3, "timeout_seconds": 5,
+                             "browser_enabled": False}})
+    monkeypatch.setattr(net.requests, "get",
+                        lambda url, **kw: _real_response(_SlowRaw(0.05)))
+    res = net.fetch("https://slow.example/")
+    assert res.status == "error" and "deadline" in res.error
+
+
+def test_streamed_body_is_read_and_size_capped(monkeypatch):
+    import io
+    net.reset_for_tests()
+    body = "<html><body>" + "real content " * 50 + "</body></html>"
+    net.configure({"fetch": {"browser_enabled": False}})
+    seen = {}
+
+    def get(url, **kw):
+        seen.update(kw)
+        return _real_response(io.BytesIO(body.encode()))
+
+    monkeypatch.setattr(net.requests, "get", get)
+    res = net.fetch("https://ok.example/")
+    assert res.status == "ok" and res.text == body and seen["stream"] is True
+    net.configure({"fetch": {"browser_enabled": False, "max_bytes": 100}})
+    res = net.fetch("https://ok.example/")
+    assert res.status == "error" and "larger than" in res.error

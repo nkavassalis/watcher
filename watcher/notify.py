@@ -123,6 +123,17 @@ def notify_health(cfg: dict, watch: dict, kind: str, reason: str) -> str | None:
     return send(cfg, subject, body)
 
 
+def notify_scheduler(cfg: dict, reason: str) -> str | None:
+    """Process-level alert from the health monitor: the scheduler is hung or
+    dead, so no watch can fire. Operational; global switches only."""
+    ecfg = cfg["email"]
+    if not ecfg.get("enabled") or not ecfg.get("to"):
+        return None
+    return send(cfg, "Watcher: the scheduler is stuck — nothing is being checked",
+                f"Watcher's health monitor reports:\n\n  {reason}\n\n"
+                "Check logs/watcher.log; restarting the process clears a hung tick.\n")
+
+
 def notify_refit(cfg: dict, watch: dict, ok: bool, reason: str) -> str | None:
     """Operational alert for the auto re-fit lifecycle (Nick: ALWAYS email
     when a re-fit runs, and when it fails). Sent regardless of the per-watch

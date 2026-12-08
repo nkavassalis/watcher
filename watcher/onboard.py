@@ -148,9 +148,9 @@ def _fail_refit(cfg: dict, conn, watch: dict, reason: str) -> dict:
     detector — the page may come back), the watch pauses for review, and the
     user always gets the bad news by email."""
     from . import db as dbmod
+    # this email IS the alert: mark it in the same write as the status
     updated = dbmod.set_spec(conn, watch["id"], watch["spec_json"],
-                             "needs_review", reason)
-    dbmod.mark_health(conn, watch["id"], "needs_review")   # this email IS the alert
+                             "needs_review", reason, health="needs_review")
     try:
         notify.notify_refit(cfg, watch, False,
                             reason + " — the old detector was kept and the watch "

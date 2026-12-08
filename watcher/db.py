@@ -165,9 +165,12 @@ def delete_watch(conn: sqlite3.Connection, watch_id: int) -> bool:
     return cur.rowcount > 0
 
 
+_UNSET = object()
+
+
 def set_spec(conn: sqlite3.Connection, watch_id: int, spec_json: str | None,
              status: str, error: str | None = None, *,
-             clear_baseline: bool = False) -> dict | None:
+             clear_baseline: bool = False, health=_UNSET) -> dict | None:
     """Onboarding outcome: ready with a spec, or needs_review with the reason.
     clear_baseline drops the hash-mode fingerprint: a freshly fitted detector
     must not compare the page against a fingerprint taken of a different url
@@ -178,6 +181,12 @@ def set_spec(conn: sqlite3.Connection, watch_id: int, spec_json: str | None,
         " baseline_hash=CASE WHEN ? THEN NULL ELSE baseline_hash END"
         " WHERE id=?",
         (spec_json, status, error, now_iso(), int(clear_baseline), watch_id))
+    if health is not _UNSET:
+        # same transaction as the status change: the watchdog thread must
+        # never see 'needs_review' without the "already emailed" marker
+        conn.execute(
+            "UPDATE watches SET health_alert_kind=?, health_alert_at=? WHERE id=?",
+            (health, now_iso() if health else None, watch_id))
     conn.commit()
     return get_watch(conn, watch_id)
 
@@ -310,14 +319,21 @@ def recent_check_statuses(conn: sqlite3.Connection, watch_id: int,
 
 
 def mark_health(conn: sqlite3.Connection, watch_id: int,
-                kind: str | None) -> None:
+                kind: str | None, expect=_UNSET) -> bool:
     """Record (or clear) the last-reported health ailment — the edge-trigger
     memory of the health pass. Paths that already emailed about a state
     (re-fit failures) mark it themselves so the watchdog doesn't double-mail."""
-    conn.execute(
-        "UPDATE watches SET health_alert_kind=?, health_alert_at=? WHERE id=?",
-        (kind, now_iso() if kind else None, watch_id))
+    sql = "UPDATE watches SET health_alert_kind=?, health_alert_at=? WHERE id=?"
+    args: tuple = (kind, now_iso() if kind else None, watch_id)
+    if expect is not _UNSET:
+        # compare-and-set: the health monitor decides from a snapshot while
+        # the scheduler thread may mark the same watch meanwhile — never
+        # overwrite a marker we did not see (that would re-send its email)
+        sql += " AND health_alert_kind IS ?"
+        args += (expect,)
+    cur = conn.execute(sql, args)
     conn.commit()
+    return cur.rowcount == 1
 
 
 def list_checks(conn: sqlite3.Connection, watch_id: int, limit: int = 50) -> list[dict]:
