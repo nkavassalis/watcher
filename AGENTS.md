@@ -163,7 +163,10 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   re-fit). `check_once` is serialized per watch (in-process lock) and works on
   a fresh row read under the lock, so check-now racing the scheduler can't
   double-email or double-strike —
-  a page outage must not burn the detector or fire an LLM call. The re-fit
+  a page outage must not burn the detector or fire an LLM call. Only `ready`
+  watches can be checked at all: the check-now API 409s anything else, and
+  the row renders the ⟳ button only when `status === 'ready'` (no button
+  that can only fail). The re-fit
   itself refuses to fit a spec to an unreal page ("NEW bot check or outage"
   alert instead), keeps the OLD spec on every failure path, and — Nick's rule
   — **always emails the outcome** (success and failure), independent of the

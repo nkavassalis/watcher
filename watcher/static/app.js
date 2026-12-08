@@ -71,7 +71,10 @@ function watchRow(w) {
         <p class="w-meta muted">Check ${fmtInterval(w.interval_minutes)} · last: ${esc(fmtTime(w.last_check_at))} · ${detail}</p>
       </div>
       <div class="w-acts">
-        <button data-act="check" data-id="${w.id}" title="check now">⟳</button>
+        ${w.status === 'ready'   /* check_once (and the API) only act on ready
+                                     watches: no button that can only fail */
+          ? `<button data-act="check" data-id="${w.id}" title="check now">⟳</button>`
+          : ''}
         <button data-act="edit" data-id="${w.id}" title="edit">&#9998;</button>
         ${w.status === 'paused'
           ? `<button data-act="resume" data-id="${w.id}" title="resume">▶</button>`

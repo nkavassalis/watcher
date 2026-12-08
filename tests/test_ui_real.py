@@ -308,10 +308,14 @@ def test_pause_and_resume(page, world):
     page.goto(world["base"] + "/", wait_until="networkidle")
     _add_watch(page, world["target"] + "/product", "price drop")
     page.wait_for_selector(".watch.ready", timeout=WAIT_MS)
+    assert page.locator('[data-act="check"]').count() == 1
     page.locator('[data-act="pause"]').first.click()
     page.wait_for_selector(".watch.paused", timeout=WAIT_MS)
+    # a paused watch cannot be checked (the API 409s) — no dead button
+    assert page.locator('[data-act="check"]').count() == 0
     page.locator('[data-act="resume"]').first.click()
     page.wait_for_selector(".watch.ready", timeout=WAIT_MS)
+    assert page.locator('[data-act="check"]').count() == 1
 
 
 def test_settings_roundtrip(page, world):
