@@ -190,7 +190,12 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 1. All SQL in `db.py`; routes thin, no SQL in `web.py`. (convention, review)
 2. `/api/*` errors are JSON, never HTML 500. `test_errors_under_api_are_json`
 3. `record_check()` is THE one place a check outcome is written. (review)
-4. Poll path makes zero LLM calls. `test_periodic_check_makes_zero_llm_calls`
+4. Poll path makes zero LLM calls. `test_periodic_check_makes_zero_llm_calls`,
+   `test_rescue_is_onboarding_only` — the rung-4 rescue is the one LLM call
+   reachable from `net.fetch`, so it is opt-in per thread via
+   `net.allow_rescue()`, which only onboarding enters (it used to fire on
+   every challenged poll; review 2026-12-08). A challenged poll stops at
+   rung 3 and records `challenged`.
    — re-scoped 2026-11-15 with auto re-fit: suspect/stale/cooldown branches
    are all zero-LLM tested; a `stale` event hands off to exactly ONE bounded
    onboarding cycle and the 24h cooldown caps the burn.
@@ -265,7 +270,10 @@ reasoning trace (`agent-egress-defense` doctrine).
   if it ever bites.
 - The manual **check-now** route runs the fetch ladder synchronously in the
   request thread — with the browser rungs enabled against a slow site it can
-  block that request for ~90 s (browser timeout + settle + rescue caps).
+  block that request for ~50 s (browser timeout + settle; no rescue on polls).
+- `rescue_wall_seconds` (45) now bounds each rescue LLM call too (the call
+  gets the remaining budget as its timeout). A thinking model that needs
+  longer than that per step just gives up — raise the knob, don't remove it.
 - Rungs 2-4 (browser ladder) have never fired against a real live challenge —
   see Unverified. Treat "browser rung works" as test-proven only.
 - Cookie jar + browser cooldown are in-memory: a restart re-learns cookies.

@@ -127,7 +127,8 @@ def onboard(cfg: dict, conn, watch: dict) -> dict:
     gets an email with the outcome, including a re-fit that hits a page
     outage or a new bot wall)."""
     refit = watch["status"] == "refitting"
-    result = net.fetch(watch["url"])
+    with net.allow_rescue():           # the one place rung 4 (LLM rescue) may run
+        result = net.fetch(watch["url"])
     if not result.ok:
         reason = result.error or f"fetch {result.status} (HTTP {result.code})"
         from . import db as dbmod

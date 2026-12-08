@@ -201,8 +201,12 @@ def test_periodic_check_makes_zero_llm_calls(conn, cfg, monkeypatch):
     monkeypatch.setattr(llm, "chat_json", never)
     monkeypatch.setattr(llm, "_post", never)
     w = _ready_watch(conn)
-    _fetch_ok(monkeypatch, RESTOCK_HTML)
+    rescue_flags = []
+    monkeypatch.setattr(net, "fetch", lambda url: rescue_flags.append(
+        net.rescue_allowed()) or FetchResult(url=url, status="ok", code=200,
+                                             text=RESTOCK_HTML, rung=0))
     check_once(cfg, conn, w)                          # must not raise
+    assert rescue_flags == [False]                    # rung 4 (LLM rescue) is off
     _fetch_ok(monkeypatch, STOCK_HTML)
     check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
 

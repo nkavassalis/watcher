@@ -13,7 +13,9 @@ single-request semantics.
 """
 from __future__ import annotations
 
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -30,6 +32,27 @@ _last_browser_launch: dict[str, float] = {}   # host -> monotonic of last rung-2
 
 # knobs live here but stay inert until configure(cfg) — see module docstring
 _cfg: dict = {}
+
+
+_local = threading.local()                    # per-thread: rung-4 rescue opt-in
+
+
+@contextmanager
+def allow_rescue():
+    """Enable rung 4 (the LLM rescue) for fetches inside this block, on this
+    thread only. Onboarding opts in; the poll path never does, so a challenged
+    poll costs zero LLM calls (invariant 4). Thread-local because the web
+    thread (check-now) and the scheduler thread fetch concurrently."""
+    prev = getattr(_local, "rescue", False)
+    _local.rescue = True
+    try:
+        yield
+    finally:
+        _local.rescue = prev
+
+
+def rescue_allowed() -> bool:
+    return getattr(_local, "rescue", False)
 
 
 def configure(cfg: dict) -> None:
@@ -249,4 +272,4 @@ def fetch(url: str) -> FetchResult:
     if now - _last_browser_launch.get(host, -1e9) < cooldown:
         return result                      # rung-2 cooldown: a stuck site can't fork a browser per second
     _last_browser_launch[host] = now
-    return browser.fetch_browser(url, _cfg, _jar)
+    return browser.fetch_browser(url, _cfg, _jar, allow_rescue=rescue_allowed())

@@ -170,7 +170,7 @@ def test_js_shell_escalates_to_browser_rung(patch_get, monkeypatch):
     import watcher
     patch_get["queue"] = [FakeResp(200, SHELL_HTML)]
     fake_browser = types.SimpleNamespace(
-        fetch_browser=lambda url, cfg, jar, intent=None: net.FetchResult(
+        fetch_browser=lambda url, cfg, jar, intent=None, **kw: net.FetchResult(
             url=url, status="ok", code=200,
             text="<html><body>" + "Delivered signed by JACOBS " * 40
                  + "</body></html>", rung=2))
@@ -196,3 +196,41 @@ def test_js_shell_falls_back_to_http_when_browser_missing(patch_get, monkeypatch
     _browser_on()
     res = net.fetch("https://cp.example/track")
     assert res.status == "ok" and res.rung == 0
+
+
+def test_rescue_is_onboarding_only(patch_get, monkeypatch):
+    """Invariant 4: the poll path never reaches rung 4. Only fetches inside
+    net.allow_rescue() (onboarding) may hand the browser the rescue."""
+    import sys
+    import types
+
+    import watcher
+    seen = []
+
+    def fake_fetch_browser(url, cfg, jar, intent=None, allow_rescue=False):
+        seen.append(allow_rescue)
+        return net.FetchResult(url=url, status="challenged", rung=2)
+
+    fake_browser = types.SimpleNamespace(fetch_browser=fake_fetch_browser)
+    monkeypatch.setitem(sys.modules, "watcher.browser", fake_browser)
+    monkeypatch.setattr(watcher, "browser", fake_browser, raising=False)
+    _browser_on()
+    patch_get["queue"] = [CHALLENGE, CHALLENGE]
+    net.fetch("https://cf.example/p")                    # poll path
+    with net.allow_rescue():
+        patch_get["queue"] = [CHALLENGE, CHALLENGE]
+        net.fetch("https://cf.example/p")                # onboarding
+    patch_get["queue"] = [CHALLENGE, CHALLENGE]
+    net.fetch("https://cf.example/p")                    # opt-in did not leak
+    assert seen == [False, True, False]
+
+
+def test_allow_rescue_is_thread_local():
+    import threading
+    out = []
+    with net.allow_rescue():
+        t = threading.Thread(target=lambda: out.append(net.rescue_allowed()))
+        t.start()
+        t.join()
+        assert net.rescue_allowed()
+    assert out == [False] and not net.rescue_allowed()

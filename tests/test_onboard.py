@@ -200,3 +200,15 @@ def test_onboard_success_resets_hash_baseline(conn, monkeypatch):
     up = onboard.onboard({"llm": {"max_html_chars": 4000}}, conn,
                          dbmod.get_watch(conn, w["id"]))
     assert up["status"] == "ready" and up["baseline_hash"] is None
+
+
+def test_onboard_fetch_may_use_rescue(conn, monkeypatch):
+    w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
+    flags = []
+    monkeypatch.setattr(net, "fetch", lambda url: flags.append(net.rescue_allowed())
+                        or FetchResult(url=url, status="ok", code=200,
+                                       text=STOCK_HTML, rung=0))
+    _script_llm(monkeypatch, [GOOD_SPEC])
+    onboard.onboard({"llm": {"max_html_chars": 4000}}, conn,
+                    dbmod.get_watch(conn, w["id"]))
+    assert flags == [True] and not net.rescue_allowed()
