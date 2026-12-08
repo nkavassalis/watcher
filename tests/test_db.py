@@ -147,3 +147,20 @@ def test_last_check_status_and_mark_refitting(conn):
     assert got["status"] == "refitting" and got["auto_refit_at"] is not None
     # the re-fit queue is the onboarding queue
     assert [x["id"] for x in dbmod.pending_onboarding(conn)] == [w["id"]]
+
+
+def test_health_columns_and_mark(conn):
+    w = _mk(conn)
+    got = dbmod.get_watch(conn, w["id"])
+    assert got["health_alert_kind"] is None and got["last_shell"] == 0
+    dbmod.mark_health(conn, w["id"], "needs_review")
+    got = dbmod.get_watch(conn, w["id"])
+    assert got["health_alert_kind"] == "needs_review" and got["health_alert_at"]
+    dbmod.mark_health(conn, w["id"], None)
+    got = dbmod.get_watch(conn, w["id"])
+    assert got["health_alert_kind"] is None and got["health_alert_at"] is None
+    dbmod.record_check(conn, w["id"], "ok", shell=1)
+    assert dbmod.get_watch(conn, w["id"])["last_shell"] == 1
+    dbmod.record_check(conn, w["id"], "ok")               # None = leave as-is
+    assert dbmod.get_watch(conn, w["id"])["last_shell"] == 1
+    assert dbmod.recent_check_statuses(conn, w["id"], 5) == ["ok", "ok"]

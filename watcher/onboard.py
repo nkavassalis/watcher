@@ -108,6 +108,7 @@ def _fail_refit(cfg: dict, conn, watch: dict, reason: str) -> dict:
     from . import db as dbmod
     updated = dbmod.set_spec(conn, watch["id"], watch["spec_json"],
                              "needs_review", reason)
+    dbmod.mark_health(conn, watch["id"], "needs_review")   # this email IS the alert
     try:
         notify.notify_refit(cfg, watch, False,
                             reason + " — the old detector was kept and the watch "

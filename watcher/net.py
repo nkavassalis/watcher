@@ -57,6 +57,7 @@ class FetchResult:
     rung: int | None = None
     error: str | None = None
     headers: dict = field(default_factory=dict)
+    shell: bool = False            # ok result that is a JS skeleton (see looks_shell)
 
     @property
     def ok(self) -> bool:
@@ -214,7 +215,8 @@ def fetch_http(url: str) -> tuple[FetchResult, bool]:
 
     ok_result = FetchResult(url=url, status="ok", code=resp.status_code,
                             text=resp.text, rung=rung,
-                            headers=dict(resp.headers or {}))
+                            headers=dict(resp.headers or {}),
+                            shell=looks_shell(resp.text))
     if looks_shell(resp.text):
         # a 200 that is only a JS shell is a failure for watching purposes:
         # climb on (the browser rung renders the XHR-filled DOM); callers get

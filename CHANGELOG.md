@@ -5,18 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Fixed
-
-- **JS-rendered pages watched a static skeleton.** A 200 whose HTML is big
-  but whose visible text is ~nothing (client-side-rendered shell) stopped the
-  fetch ladder at rung 0, so a hash watch on a Canada Post tracking page
-  reported "no change" hourly for 15 days while the parcel moved and was
-  delivered. Shells now escalate to the browser rungs (rendered DOM), with
-  the shell as fallback when the browser is unavailable. Also hardened the
-  browser-missing fallback in `fetch()` (a broken module no longer escapes
-  the "never raises" promise).
-
 ### Added
+
+- **Watch health watchdog.** Every state in which a watch cannot possibly
+  fire now emails exactly once per episode: `needs_review` (including
+  onboarding failure — a watch could sit there silently for days),
+  `not_checked` (last check over 2× the user's interval + 2h, host not
+  blocked), `blind_streak` (5 consecutive challenged/blocked/error/unreal
+  checks), and `shell_only` (a JS-skeleton page while the rendering browser
+  is unavailable). Edge-triggered via a per-watch alert column, re-arms on
+  recovery, ignores the per-watch email toggle (operational alert), silent
+  for paused watches, and never double-mails an episode a re-fit alert
+  already announced.
 
 - **Self-healing detectors.** If a condition watch finds neither its "met"
   nor its "not yet" signal on two consecutive real polls (the site redesigned
@@ -39,6 +39,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **JS-rendered pages watched a static skeleton.** A 200 whose HTML is big
+  but whose visible text is ~nothing (client-side-rendered shell) stopped the
+  fetch ladder at rung 0, so a hash watch on a Canada Post tracking page
+  reported "no change" hourly for 15 days while the parcel moved and was
+  delivered. Shells now escalate to the browser rungs (rendered DOM), with
+  the shell as fallback when the browser is unavailable. Also hardened the
+  browser-missing fallback in `fetch()` (a broken module no longer escapes
+  the "never raises" promise).
 - `pytest.ini` was never committed — the seeder's `.gitignore` `*.ini` pattern
   silently ate it, so clones ran the whole suite un-deselected with no `ui`
   marker registered. Now un-ignored and tracked.

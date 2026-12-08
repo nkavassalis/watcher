@@ -66,12 +66,12 @@ bind, `/api/health` ok, graination watch onboarded + polled.
 ## How to run the tests
 
 ```bash
-.venv/bin/python -m pytest              # hermetic tier: 124 pass, 1 skip (theme)
+.venv/bin/python -m pytest              # hermetic tier: 133 pass, 1 skip (theme)
 .venv/bin/python -m pytest -m ui        # browser tier: 8 pass; needs port 8177 free
 .venv/bin/ruff check .                  # clean
 ```
 
-Current state (2026-12-08): 124 hermetic + 8 browser tests, all passing on
+Current state (2026-12-08): 133 hermetic + 8 browser tests, all passing on
 Python 3.12.3 / Flask 3.1 / Playwright 1.63 (pinned). The ui tier boots the
 real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 — no third party is contacted by either tier.
@@ -155,6 +155,22 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   checks table) when the browser is disabled/unavailable/cooldown. Distinct
   from `looks_unreal` (tiny HTML or outage/bot-wall signatures), which is
   about not counting garbage against a detector.
+- **Watch health watchdog (the watchdog's mouth).** Every state in which a
+  watch *cannot possibly fire* emails exactly once per episode —
+  `health_pass()` runs every scheduler tick, is deterministic/LLM-free, and
+  edge-triggers via `watches.health_alert_kind` (re-arms when the watch
+  recovers; re-fires on the next episode). Ailments: `needs_review` (any
+  path that lands it there — onboarding failure included; scar 2026-12-08:
+  a watch sat in needs_review for 10 days with no email because only the
+  `changed` transition had a mouth), `not_checked` (last check older than
+  2× interval + 2h grace and the host isn't blocked), `blind_streak` (5
+  consecutive challenged/blocked/error/unreal checks), `shell_only` (fetches
+  keep resolving to a JS skeleton while the browser rung is unavailable —
+  `record_check(shell=…)` records it). Health emails are operational: they
+  ignore the per-watch `notify_email` toggle, like re-fit alerts. Refit/
+  cooldown/crash paths `mark_health` themselves so the same episode never
+  double-mails. Paused watches are silent (user's choice); the appearance-
+  only condition spec remains the one documented undetectable state.
 - **Settings Save never launders an env-provided `api_key` onto disk**
   (`config.save` blanks it; a file-origin key round-trips).
 

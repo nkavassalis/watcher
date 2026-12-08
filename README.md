@@ -43,6 +43,12 @@ Day-to-day polling makes zero LLM calls.
   re-fit that meets one alerts you instead of fitting garbage, the old
   detector survives any failed re-fit, and a second staleness within 24h
   waits for you in `needs_review` instead of burning more LLM calls.
+- **Watch health watchdog**: any state in which a watch cannot possibly fire
+  emails you exactly once per episode — it landed in `needs_review`, it has
+  not been checked in over 2× its interval, five consecutive checks were all
+  blocked/challenged/error, or it keeps seeing only a JavaScript shell while
+  the renderer is unavailable. Quiet again after it recovers; paused watches
+  are silent.
 
 ## Requirements
 

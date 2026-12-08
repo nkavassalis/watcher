@@ -99,6 +99,30 @@ def notify_change(cfg: dict, watch: dict, detail: str) -> str | None:
     return send(cfg, subject, body)
 
 
+HEALTH_LABELS = {
+    "needs_review": "needs your review",
+    "not_checked": "has not been checked",
+    "blind_streak": "cannot see the page",
+    "shell_only": "is only seeing a JavaScript shell",
+}
+
+
+def notify_health(cfg: dict, watch: dict, kind: str, reason: str) -> str | None:
+    """Watch-health alert (the watchdog's mouth). Operational, like the
+    re-fit emails: independent of the per-watch notify_email toggle."""
+    ecfg = cfg["email"]
+    if not ecfg.get("enabled") or not ecfg.get("to"):
+        return None
+    label = HEALTH_LABELS.get(kind, kind)
+    subject = f"Watcher: {watch['url']} — {label}"
+    body = (f"Health alert for watch: {watch.get('name') or watch['url']}\n"
+            f"URL: {watch['url']}\n"
+            f"What you asked to watch for: {watch['intent']}\n"
+            f"State: {label}\n"
+            f"Details: {reason}\n")
+    return send(cfg, subject, body)
+
+
 def notify_refit(cfg: dict, watch: dict, ok: bool, reason: str) -> str | None:
     """Operational alert for the auto re-fit lifecycle (Nick: ALWAYS email
     when a re-fit runs, and when it fails). Sent regardless of the per-watch

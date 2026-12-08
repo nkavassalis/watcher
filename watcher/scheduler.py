@@ -16,6 +16,8 @@ log = logging.getLogger("watcher.scheduler")
 
 ERROR_RETRY_CAP_MINUTES = 60          # an errored check retries within the hour at most
 REFIT_COOLDOWN_HOURS = 24             # stale twice within a day -> human, not LLM
+BLIND_STREAK_N = 5                    # consecutive not-seeing checks -> alert
+NOT_CHECKED_GRACE_HOURS = 2           # slack on top of 2x interval before alerting
 
 
 def _refit_email(cfg: dict, watch: dict, ok: bool, reason: str) -> None:
@@ -46,12 +48,78 @@ def _begin_refit(cfg: dict, conn, watch: dict) -> dict:
                      f"the detector went blind again within {REFIT_COOLDOWN_HOURS} "
                      "hours of the last auto-refit — the automatic re-fit is not "
                      "keeping up; review the watch in the UI")
+        db.mark_health(conn, watch["id"], "needs_review")   # already emailed
         return updated
     db.record_check(conn, watch["id"], "stale",
                     detail="detector blind — no needle found on two consecutive "
                            "polls; auto-refit queued")
     db.mark_refitting(conn, watch["id"])
     return db.get_watch(conn, watch["id"])
+
+
+# ---- watch health: every state in which a watch cannot possibly fire speaks up
+# exactly once. Deterministic, LLM-free, edge-triggered per episode: an ailment
+# emails once and stays quiet until the watch recovers and falls ill again.
+
+def _health_ailment(conn, w: dict, now: str) -> tuple[str, str] | None:
+    if w["status"] == "needs_review":
+        return ("needs_review",
+                w.get("onboard_error")
+                or "onboarding or re-fit did not produce a usable detector")
+    if w["status"] == "refitting":
+        if w["updated_at"] and w["updated_at"] < db.iso_minus(NOT_CHECKED_GRACE_HOURS):
+            return ("not_checked",
+                    "an auto re-fit has been queued for over "
+                    f"{NOT_CHECKED_GRACE_HOURS}h without completing — check the "
+                    "server log (is the LLM endpoint up?)")
+        return None
+    if w["status"] != "ready":
+        return None                       # pending: user just added it; paused: their call
+    recent = db.recent_check_statuses(conn, w["id"], BLIND_STREAK_N)
+    if len(recent) == BLIND_STREAK_N and all(
+            s in ("challenged", "blocked", "error", "unreal") for s in recent):
+        return ("blind_streak",
+                f"the last {BLIND_STREAK_N} checks were all challenged/blocked/"
+                "error/unreal — Watcher is not seeing this page at all")
+    if w.get("last_shell"):
+        return ("shell_only",
+                "the page is JavaScript-rendered and the rendering browser is "
+                "unavailable (disabled, missing, or in cooldown) — Watcher is "
+                "comparing an empty skeleton")
+    grace_hours = (2 * w["interval_minutes"] / 60) + NOT_CHECKED_GRACE_HOURS
+    stale_before = db.iso_minus(grace_hours)
+    host = db._host_of(w["url"])
+    if w["last_check_at"]:
+        if (w["last_check_at"] < stale_before
+                and not db.host_blocked(conn, host, now)):
+            return ("not_checked",
+                    f"last check was {w['last_check_at']} — over {grace_hours:.0f}h "
+                    "ago for an interval the user set to "
+                    f"{w['interval_minutes']} min; check the server log")
+    elif w["updated_at"] and w["updated_at"] < stale_before \
+            and not db.host_blocked(conn, host, now):
+        return ("not_checked", "this watch has never completed a scheduled check")
+    return None
+
+
+def health_pass(cfg: dict, conn) -> None:
+    for w in db.list_watches(conn):
+        if w["status"] == "paused":
+            continue
+        ailment = _health_ailment(conn, w, db.now_iso())
+        if ailment is None:
+            if w["health_alert_kind"]:
+                db.mark_health(conn, w["id"], None)      # recovered: re-arm
+            continue
+        kind, reason = ailment
+        if w["health_alert_kind"] == kind:
+            continue                                      # this episode already told
+        db.mark_health(conn, w["id"], kind)
+        try:
+            notify.notify_health(cfg, w, kind, reason)
+        except notify.NotifyError as e:
+            log.warning("health alert email failed for watch %s: %s",
+                        w["id"], e)
 
 
 def check_once(cfg: dict, conn, watch: dict) -> dict:
@@ -65,7 +133,8 @@ def check_once(cfg: dict, conn, watch: dict) -> dict:
                                    cfg["fetch"]["block_backoff_base_seconds"],
                                    cfg["fetch"]["block_backoff_max_seconds"])
         detail = f"blocked (HTTP {result.code}); host paused {delay}s"
-        db.record_check(conn, watch["id"], "blocked", rung=result.rung, detail=detail)
+        db.record_check(conn, watch["id"], "blocked", rung=result.rung, detail=detail,
+                        shell=0)
         db.schedule_next(conn, watch["id"], watch["interval_minutes"])
         return db.get_watch(conn, watch["id"])
 
@@ -136,7 +205,8 @@ def check_once(cfg: dict, conn, watch: dict) -> dict:
     db.record_check(
         conn, watch["id"], ev["status"], rung=result.rung, detail=detail,
         matched=json.dumps(ev["matched"]) if ev["matched"] else None,
-        snapshot_hash=ev["snapshot_hash"], baseline_hash=ev["baseline_hash"])
+        snapshot_hash=ev["snapshot_hash"], baseline_hash=ev["baseline_hash"],
+        shell=int(result.shell))
     db.schedule_next(conn, watch["id"], watch["interval_minutes"])
     return db.get_watch(conn, watch["id"])
 
@@ -186,6 +256,7 @@ class Scheduler(threading.Thread):
                                      "the automatic re-fit crashed (see server log); "
                                      "the old detector was kept and the watch is "
                                      "paused for review")
+                        db.mark_health(conn, w["id"], "needs_review")  # already emailed
                     else:
                         db.set_spec(conn, w["id"], None, "needs_review",
                                     "onboarding crashed")
@@ -201,5 +272,6 @@ class Scheduler(threading.Thread):
             self._ticks += 1
             if self._ticks % 100 == 1:
                 db.prune_checks(conn)
+            health_pass(cfg, conn)
         finally:
             conn.close()

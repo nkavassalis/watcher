@@ -102,6 +102,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE watches SET name=NULL WHERE name=url")
     if "auto_refit_at" not in cols:
         conn.execute("ALTER TABLE watches ADD COLUMN auto_refit_at TEXT")
+    if "health_alert_kind" not in cols:
+        conn.execute("ALTER TABLE watches ADD COLUMN health_alert_kind TEXT")
+    if "health_alert_at" not in cols:
+        conn.execute("ALTER TABLE watches ADD COLUMN health_alert_at TEXT")
+    if "last_shell" not in cols:
+        conn.execute(
+            "ALTER TABLE watches ADD COLUMN last_shell INTEGER NOT NULL DEFAULT 0")
 
 
 def path_of(conn: sqlite3.Connection) -> str:
@@ -216,8 +223,11 @@ def schedule_next(conn: sqlite3.Connection, watch_id: int, minutes: int) -> None
 def record_check(conn: sqlite3.Connection, watch_id: int, status: str,
                  rung: int | None = None, detail: str | None = None,
                  matched: str | None = None, snapshot_hash: str | None = None,
-                 baseline_hash: str | None = None) -> dict:
-    """THE one place a check outcome is written: check row + watch bookkeeping."""
+                 baseline_hash: str | None = None,
+                 shell: int | None = None) -> dict:
+    """THE one place a check outcome is written: check row + watch bookkeeping.
+    `shell` (0/1) records that the fetched page was a JavaScript skeleton —
+    the health watchdog alerts when a watch keeps only ever seeing one."""
     conn.execute(
         "INSERT INTO checks (watch_id, status, rung, detail, matched_json, snapshot_hash)"
         " VALUES (?, ?, ?, ?, ?, ?)",
@@ -228,11 +238,33 @@ def record_check(conn: sqlite3.Connection, watch_id: int, status: str,
     streak = streak + 1 if status == "error" else 0
     conn.execute(
         "UPDATE watches SET last_check_at=?, last_status=?, last_detail=?,"
-        " fail_streak=?, baseline_hash=COALESCE(?, baseline_hash), updated_at=?"
+        " fail_streak=?, baseline_hash=COALESCE(?, baseline_hash),"
+        " last_shell=COALESCE(?, last_shell), updated_at=?"
         " WHERE id=?",
-        (now_iso(), status, detail, streak, baseline_hash, now_iso(), watch_id))
+        (now_iso(), status, detail, streak, baseline_hash, shell, now_iso(),
+         watch_id))
     conn.commit()
     return get_watch(conn, watch_id)
+
+
+def recent_check_statuses(conn: sqlite3.Connection, watch_id: int,
+                          n: int = 5) -> list[str]:
+    """Statuses of the last n checks, newest first."""
+    rows = conn.execute(
+        "SELECT status FROM checks WHERE watch_id=? ORDER BY id DESC LIMIT ?",
+        (watch_id, n)).fetchall()
+    return [r["status"] for r in rows]
+
+
+def mark_health(conn: sqlite3.Connection, watch_id: int,
+                kind: str | None) -> None:
+    """Record (or clear) the last-reported health ailment — the edge-trigger
+    memory of the health pass. Paths that already emailed about a state
+    (re-fit failures) mark it themselves so the watchdog doesn't double-mail."""
+    conn.execute(
+        "UPDATE watches SET health_alert_kind=?, health_alert_at=? WHERE id=?",
+        (kind, now_iso() if kind else None, watch_id))
+    conn.commit()
 
 
 def list_checks(conn: sqlite3.Connection, watch_id: int, limit: int = 50) -> list[dict]:

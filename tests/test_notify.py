@@ -133,3 +133,18 @@ def test_notify_refit_silent_when_disabled(monkeypatch):
                                {"url": "u", "intent": "i"}, True, "x") is None
     assert notify.notify_refit({"email": {"enabled": True, "to": ""}},
                                {"url": "u", "intent": "i"}, False, "x") is None
+
+
+def test_notify_health_subject_and_optout_independence(monkeypatch):
+    from watcher import notify
+    sent = []
+    monkeypatch.setattr(notify, "send",
+                        lambda cfg, s, b, html=False: sent.append((s, b)) or "mid")
+    cfg = {"email": {"enabled": True, "to": "n@e.com"}}
+    w = {"url": "https://x.example/p", "intent": "back in stock", "name": "X"}
+    mid = notify.notify_health(cfg, w, "blind_streak", "5 challenged")
+    assert mid == "mid" and "cannot see the page" in sent[0][0]
+    assert "back in stock" in sent[0][1]
+    # disabled globally -> silent; there is no per-watch toggle to consult
+    assert notify.notify_health({"email": {"enabled": False, "to": "n@e.com"}},
+                                w, "needs_review", "x") is None

@@ -10,7 +10,7 @@ from conftest import inert_cfg
 from watcher import db as dbmod
 from watcher import llm, net, notify
 from watcher.net import FetchResult
-from watcher.scheduler import Scheduler, check_once
+from watcher.scheduler import Scheduler, check_once, health_pass
 
 STOCK_HTML = "<html><body><p>Out of stock</p></body></html>"
 RESTOCK_HTML = "<html><body><p>In stock — add to cart</p></body></html>"
@@ -385,3 +385,102 @@ def test_refit_crash_alerts_human_and_keeps_spec(conn, cfg, monkeypatch):
     got = dbmod.get_watch(conn, w["id"])
     assert got["status"] == "needs_review" and got["spec_json"] == w["spec_json"]
     assert len(sent) == 1 and "crashed" in sent[0][1]
+
+
+# ---- watch health watchdog ---------------------------------------------------
+
+
+def _set_watch(conn, wid, **cols):
+    sets = ", ".join(f"{k}=?" for k in cols)
+    conn.execute(f"UPDATE watches SET {sets} WHERE id=?", (*cols.values(), wid))
+    conn.commit()
+
+
+def test_health_needs_review_emails_once_and_rearms(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    dbmod.set_spec(conn, w["id"], None, "needs_review", "cross-check failed")
+    health_pass(cfg, conn)
+    assert len(sent) == 1 and "needs your review" in sent[0][0]
+    assert "cross-check failed" in sent[0][1]
+    health_pass(cfg, conn)                                # episode already told
+    assert len(sent) == 1
+    _set_watch(conn, w["id"], status="ready", last_check_at=dbmod.now_iso())
+    health_pass(cfg, conn)                                # recovered: re-arm
+    assert dbmod.get_watch(conn, w["id"])["health_alert_kind"] is None
+    dbmod.set_spec(conn, w["id"], None, "needs_review", "again")
+    health_pass(cfg, conn)
+    assert len(sent) == 2                                 # new episode emails
+
+
+def test_health_not_checked(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn, iv=1440)
+    _set_watch(conn, w["id"], last_check_at=dbmod.iso_minus(72))
+    health_pass(cfg, conn)
+    assert len(sent) == 1 and "has not been checked" in sent[0][0]
+    # a host-level block is blind_streak's story to tell, not this one
+    _set_watch(conn, w["id"], health_alert_kind=None, health_alert_at=None)
+    dbmod.note_host_block(conn, dbmod._host_of(w["url"]), 60, 3600)
+    health_pass(cfg, conn)
+    assert len(sent) == 1
+
+
+def test_health_blind_streak_needs_five(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    for _ in range(4):
+        dbmod.record_check(conn, w["id"], "challenged")
+    health_pass(cfg, conn)
+    assert sent == []
+    dbmod.record_check(conn, w["id"], "blocked")
+    health_pass(cfg, conn)
+    assert len(sent) == 1 and "cannot see the page" in sent[0][0]
+
+
+def test_health_shell_only(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    dbmod.record_check(conn, w["id"], "ok", rung=0, shell=1,
+                       detail="no change since last check")
+    health_pass(cfg, conn)
+    assert len(sent) == 1 and "JavaScript shell" in sent[0][0]
+    # a rendered (browser-rung) check clears the ailment
+    dbmod.record_check(conn, w["id"], "ok", rung=2, shell=0,
+                       detail="no change since last check")
+    health_pass(cfg, conn)
+    assert dbmod.get_watch(conn, w["id"])["health_alert_kind"] is None
+
+
+def test_check_once_records_shell_flag(conn, cfg, monkeypatch):
+    monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
+        url=url, status="ok", code=200, text=BLIND_HTML, rung=0, shell=True))
+    # BLIND_HTML has absent needles => suspect path; use hash spec to isolate
+    hw = _ready_watch(conn, spec=HASH_SPEC)
+    up = check_once(cfg, conn, hw)
+    assert up["last_shell"] == 1
+    _fetch_ok(monkeypatch, RESTOCK_HTML)
+    up = check_once(cfg, conn, dbmod.get_watch(conn, hw["id"]))
+    assert up["last_shell"] == 0
+
+
+def test_health_paused_is_silent(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    _set_watch(conn, w["id"], status="paused", last_check_at=dbmod.iso_minus(720))
+    health_pass(cfg, conn)
+    assert sent == []
+
+
+def test_refit_failure_does_not_double_email(conn, cfg, monkeypatch):
+    """The re-fit FAILED email IS the alert for that episode; the watchdog
+    must not send a second 'needs your review' for the same state."""
+    from watcher import onboard
+    w = _refitting_watch(conn)
+    monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
+        url=url, status="error", error="connection refused"))
+    sent = _sent(monkeypatch)
+    onboard.onboard(cfg, conn, w)
+    assert len(sent) == 1 and "FAILED" in sent[0][0]
+    health_pass(cfg, conn)
+    assert len(sent) == 1
