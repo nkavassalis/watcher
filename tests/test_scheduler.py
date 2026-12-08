@@ -10,7 +10,7 @@ from conftest import inert_cfg
 from watcher import db as dbmod
 from watcher import llm, net, notify
 from watcher.net import FetchResult
-from watcher.scheduler import Scheduler, check_once, health_pass
+from watcher.scheduler import HealthMonitor, Scheduler, check_once, health_pass
 
 STOCK_HTML = "<html><body><p>Out of stock</p></body></html>"
 RESTOCK_HTML = "<html><body><p>In stock — add to cart</p></body></html>"
@@ -25,6 +25,14 @@ def cfg():
     c = inert_cfg()
     c["email"].update({"enabled": True, "to": "nick@example.com"})
     return c
+
+
+def _page(text):
+    """A realistic-size page: hash watches (rightly) refuse to diff a <300-char
+    stub, which is what an outage interstitial looks like."""
+    return ("<html><body><h1>" + text + "</h1>"
+            + "<p>Ordinary page furniture that does not change.</p>" * 8
+            + "</body></html>")
 
 
 def _ready_watch(conn, spec=SPEC, url="https://x.example/p", iv=1440, notify_email=1):
@@ -70,14 +78,42 @@ def test_change_triggers_once_email_on_transition(conn, cfg, monkeypatch):
     assert up2["last_status"] == "changed" and len(sent) == 1
 
 
+@pytest.mark.parametrize("blip", [
+    FetchResult(url="u", status="error", error="timeout"),
+    FetchResult(url="u", status="challenged", code=403, rung=1),
+    FetchResult(url="u", status="blocked", code=429, rung=0),
+])
+def test_transient_failure_does_not_rearm_edge_trigger(conn, cfg, monkeypatch, blip):
+    """in stock -> one failed fetch -> still in stock = ONE email, not two."""
+    w = _ready_watch(conn)
+    sent = _sent(monkeypatch)
+    _fetch_ok(monkeypatch, RESTOCK_HTML)
+    check_once(cfg, conn, w)
+    monkeypatch.setattr(net, "fetch", lambda url: blip)
+    check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    dbmod.clear_host_block(conn, dbmod._host_of(w["url"]))
+    _fetch_ok(monkeypatch, RESTOCK_HTML)
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["last_status"] == "changed" and len(sent) == 1
+
+
+def test_edge_trigger_rearms_after_condition_clears(conn, cfg, monkeypatch):
+    w = _ready_watch(conn)
+    sent = _sent(monkeypatch)
+    for html in (RESTOCK_HTML, STOCK_HTML, RESTOCK_HTML):
+        _fetch_ok(monkeypatch, html)
+        check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert len(sent) == 2                       # sold out in between: a new episode
+
+
 def test_hash_mode_emails_every_change(conn, cfg, monkeypatch):
     w = _ready_watch(conn, spec=HASH_SPEC)
     sent = _sent(monkeypatch)
-    _fetch_ok(monkeypatch, "<p>version 1</p>")
+    _fetch_ok(monkeypatch, _page("version 1"))
     check_once(cfg, conn, w)                                # baseline, no email
-    _fetch_ok(monkeypatch, "<p>version 2</p>")
+    _fetch_ok(monkeypatch, _page("version 2"))
     check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
-    _fetch_ok(monkeypatch, "<p>version 3</p>")
+    _fetch_ok(monkeypatch, _page("version 3"))
     up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert len(sent) == 2 and up["last_status"] == "changed"
 
@@ -173,8 +209,12 @@ def test_periodic_check_makes_zero_llm_calls(conn, cfg, monkeypatch):
     monkeypatch.setattr(llm, "chat_json", never)
     monkeypatch.setattr(llm, "_post", never)
     w = _ready_watch(conn)
-    _fetch_ok(monkeypatch, RESTOCK_HTML)
+    rescue_flags = []
+    monkeypatch.setattr(net, "fetch", lambda url: rescue_flags.append(
+        net.rescue_allowed()) or FetchResult(url=url, status="ok", code=200,
+                                             text=RESTOCK_HTML, rung=0))
     check_once(cfg, conn, w)                          # must not raise
+    assert rescue_flags == [False]                    # rung 4 (LLM rescue) is off
     _fetch_ok(monkeypatch, STOCK_HTML)
     check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
 
@@ -240,12 +280,26 @@ def _no_llm(monkeypatch):
     monkeypatch.setattr(llm, "chat", never)
 
 
-def _refitting_watch(conn, spec=SPEC, notify_email=1, auto_refit_at=None):
+def _refitting_watch(conn, spec=SPEC, notify_email=1, auto_refit_at=None,
+                     exhausted=False):
+    """exhausted=True: the transient-retry schedule is used up, so the next
+    transient failure is final (needs_review + FAILED email)."""
+    from watcher import onboard
     w = _ready_watch(conn, spec=spec, notify_email=notify_email)
-    conn.execute("UPDATE watches SET status='refitting', auto_refit_at=? WHERE id=?",
-                 (auto_refit_at or dbmod.now_iso(), w["id"]))
+    conn.execute("UPDATE watches SET status='refitting', auto_refit_at=?,"
+                 " onboard_attempts=? WHERE id=?",
+                 (auto_refit_at or dbmod.now_iso(),
+                  len(onboard.RETRY_BACKOFF_MINUTES) if exhausted else 0, w["id"]))
     conn.commit()
     return dbmod.get_watch(conn, w["id"])
+
+
+def _age_last_check(conn, wid, hours=2):
+    """Backdate the newest check row: the second blind strike only counts
+    once the first sighting is a poll interval old (capped at 1h)."""
+    conn.execute("UPDATE checks SET ts=? WHERE id=(SELECT MAX(id) FROM checks"
+                 " WHERE watch_id=?)", (dbmod.iso_minus(hours), wid))
+    conn.commit()
 
 
 def _llm_ok(monkeypatch):
@@ -276,6 +330,7 @@ def test_two_consecutive_blind_polls_queue_refit(conn, cfg, monkeypatch):
     w = _ready_watch(conn)
     _fetch_ok(monkeypatch, BLIND_HTML)
     check_once(cfg, conn, w)
+    _age_last_check(conn, w["id"])
     up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert up["status"] == "refitting" and up["auto_refit_at"] is not None
     assert dbmod.list_checks(conn, w["id"])[0]["status"] == "stale"
@@ -322,7 +377,7 @@ def test_refit_success_fits_new_spec_and_emails(conn, cfg, monkeypatch):
 
 def test_refit_failure_keeps_old_spec_and_emails(conn, cfg, monkeypatch):
     from watcher import onboard
-    w = _refitting_watch(conn)
+    w = _refitting_watch(conn, exhausted=True)
     monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
         url=url, status="error", error="connection refused"))
     sent = _sent(monkeypatch)
@@ -337,7 +392,7 @@ def test_refit_refuses_unreal_page_and_alerts(conn, cfg, monkeypatch):
     """A re-fit that meets an outage or a NEW bot wall must not fit a spec to
     the interstitial — it alerts instead."""
     from watcher import onboard
-    w = _refitting_watch(conn)
+    w = _refitting_watch(conn, exhausted=True)
     _fetch_ok(monkeypatch, OUTAGE_HTML)
     _no_llm(monkeypatch)                                # LLM never sees garbage
     sent = _sent(monkeypatch)
@@ -357,6 +412,7 @@ def test_refit_cooldown_bounces_to_human(conn, cfg, monkeypatch):
     w = dbmod.get_watch(conn, w["id"])
     _fetch_ok(monkeypatch, BLIND_HTML)
     check_once(cfg, conn, w)
+    _age_last_check(conn, w["id"])
     up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert up["status"] == "needs_review"
     assert len(sent) == 1 and "again within" in sent[0][1]
@@ -476,7 +532,7 @@ def test_refit_failure_does_not_double_email(conn, cfg, monkeypatch):
     """The re-fit FAILED email IS the alert for that episode; the watchdog
     must not send a second 'needs your review' for the same state."""
     from watcher import onboard
-    w = _refitting_watch(conn)
+    w = _refitting_watch(conn, exhausted=True)
     monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
         url=url, status="error", error="connection refused"))
     sent = _sent(monkeypatch)
@@ -484,3 +540,328 @@ def test_refit_failure_does_not_double_email(conn, cfg, monkeypatch):
     assert len(sent) == 1 and "FAILED" in sent[0][0]
     health_pass(cfg, conn)
     assert len(sent) == 1
+
+
+
+# ---- JS skeletons are never judged as "the page" ------------------------------
+
+SHELL_PAGE = ("<html><head>" + "<script>var app=function(){return 1};</script>" * 40
+              + "</head><body><div id='app'></div></body></html>")
+
+
+def _fetch_shell(monkeypatch):
+    monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
+        url=url, status="ok", code=200, text=SHELL_PAGE, rung=0, shell=True))
+
+
+def test_shell_never_counts_toward_staleness(conn, cfg, monkeypatch):
+    """A JS skeleton has no needles; with no browser that must not burn the
+    detector and fire an LLM re-fit against the skeleton."""
+    _no_llm(monkeypatch)
+    w = _ready_watch(conn)
+    _fetch_shell(monkeypatch)
+    for _ in range(3):
+        up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "ready" and up["last_shell"] == 1
+    assert {r["status"] for r in dbmod.list_checks(conn, w["id"])} == {"unreal"}
+
+
+def test_shell_only_alert_fires_for_condition_watch(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    _fetch_shell(monkeypatch)
+    check_once(cfg, conn, w)
+    health_pass(cfg, conn)
+    assert len(sent) == 1 and "JavaScript shell" in sent[0][0]
+
+
+def test_suspect_row_records_shell_flag_cleared(conn, cfg, monkeypatch):
+    w = _ready_watch(conn)
+    dbmod.record_check(conn, w["id"], "ok", shell=1)
+    _fetch_ok(monkeypatch, BLIND_HTML)                  # a real (rendered) blind page
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert dbmod.list_checks(conn, w["id"])[0]["status"] == "suspect"
+    assert up["last_shell"] == 0
+
+
+def test_onboarding_refuses_shell(conn, cfg, monkeypatch):
+    from watcher import onboard
+    _no_llm(monkeypatch)
+    w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
+    _fetch_shell(monkeypatch)
+    up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "pending" and up["spec_json"] is None   # browser cooldown?
+    conn.execute("UPDATE watches SET onboard_attempts=99 WHERE id=?", (w["id"],))
+    conn.commit()
+    up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "needs_review" and "JavaScript" in up["onboard_error"]
+
+
+def test_refit_refuses_shell_and_keeps_spec(conn, cfg, monkeypatch):
+    from watcher import onboard
+    _no_llm(monkeypatch)
+    sent = _sent(monkeypatch)
+    w = _refitting_watch(conn, exhausted=True)
+    _fetch_shell(monkeypatch)
+    up = onboard.onboard(cfg, conn, w)
+    assert up["status"] == "needs_review" and up["spec_json"] == w["spec_json"]
+    assert len(sent) == 1 and "FAILED" in sent[0][0]
+
+
+
+def test_refit_transient_failure_keeps_refitting_quietly(conn, cfg, monkeypatch):
+    """One failed re-fetch during an auto re-fit retries later: old spec kept,
+    still refitting, no FAILED email and no health alarm yet."""
+    from watcher import onboard
+    w = _refitting_watch(conn)
+    monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
+        url=url, status="error", error="connection refused"))
+    sent = _sent(monkeypatch)
+    up = onboard.onboard(cfg, conn, w)
+    assert up["status"] == "refitting" and up["spec_json"] == w["spec_json"]
+    assert up["onboard_attempts"] == 1 and sent == []
+    _set_watch(conn, w["id"], updated_at=dbmod.iso_minus(5))   # hours into backoff
+    health_pass(cfg, conn)
+    assert sent == []                                    # retrying is not "stuck"
+    _set_watch(conn, w["id"], next_check_at=dbmod.iso_minus(3))
+    health_pass(cfg, conn)                               # an OVERDUE attempt is
+    assert len(sent) == 1 and "has not been checked" in sent[0][0]
+
+
+def test_manual_check_refit_is_due_immediately(conn, cfg, monkeypatch):
+    """A blind check-now hours before the next scheduled poll must not leave
+    the queued re-fit waiting for the old next_check_at."""
+    _no_llm(monkeypatch)
+    w = _ready_watch(conn)
+    dbmod.schedule_next(conn, w["id"], 600)
+    _fetch_ok(monkeypatch, BLIND_HTML)
+    dbmod.record_check(conn, w["id"], "suspect")
+    _age_last_check(conn, w["id"])
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "refitting"
+    assert [x["id"] for x in dbmod.pending_onboarding(conn)] == [w["id"]]
+
+
+
+# ---- strike timing + one check per watch at a time ----------------------------
+
+def test_blind_double_click_is_one_strike(conn, cfg, monkeypatch):
+    """Two blind check-nows a second apart are one observation, not two —
+    no LLM re-fit until the first sighting is a poll interval old."""
+    _no_llm(monkeypatch)
+    w = _ready_watch(conn, iv=1440)
+    _fetch_ok(monkeypatch, BLIND_HTML)
+    for _ in range(3):
+        up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "ready"
+    assert [r["status"] for r in dbmod.list_checks(conn, w["id"])] == ["suspect"] * 3
+    assert "too soon" in up["last_detail"]
+    # the gap is measured from the FIRST sighting of the streak
+    conn.execute("UPDATE checks SET ts=? WHERE id=(SELECT MIN(id) FROM checks"
+                 " WHERE watch_id=?)", (dbmod.iso_minus(1.1), w["id"]))
+    conn.commit()
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "refitting"
+
+
+def test_strike_gap_scales_down_with_short_intervals(conn, cfg, monkeypatch):
+    _no_llm(monkeypatch)
+    w = _ready_watch(conn, iv=5)
+    _fetch_ok(monkeypatch, BLIND_HTML)
+    check_once(cfg, conn, w)
+    _age_last_check(conn, w["id"], hours=6 / 60)          # 6 min > 5-min interval
+    assert check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))["status"] == "refitting"
+
+
+def test_concurrent_checks_send_one_email(conn, cfg, monkeypatch):
+    """check-now (web thread) racing a scheduled check (scheduler thread)."""
+    import threading
+    import time as _time
+    w = _ready_watch(conn)
+    sent = []
+
+    def slow_send(cfg_, subject, body, html=False):     # a real Gmail POST takes ~1 s
+        _time.sleep(0.3)
+        sent.append(subject)
+        return "mid"
+
+    monkeypatch.setattr(notify, "send", slow_send)
+
+    def slow_fetch(url):
+        _time.sleep(0.05)
+        return FetchResult(url=url, status="ok", code=200, text=RESTOCK_HTML, rung=0)
+
+    monkeypatch.setattr(net, "fetch", slow_fetch)
+    path = dbmod.path_of(conn)
+
+    def run():
+        c = dbmod.connect(path)
+        try:
+            check_once(cfg, c, dbmod.get_watch(c, w["id"]))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(sent) == 1
+    assert len(dbmod.list_checks(conn, w["id"])) == 2      # both checks did run
+
+
+def test_check_once_skips_watch_paused_meanwhile(conn, cfg, monkeypatch):
+    w = _ready_watch(conn)
+    _set_watch(conn, w["id"], status="paused")
+    monkeypatch.setattr(net, "fetch", lambda url: (_ for _ in ()).throw(
+        AssertionError("a paused watch must not be fetched")))
+    assert check_once(cfg, conn, w)["status"] == "paused"
+
+
+def test_host_blocked_mid_tick_skips_sibling_watch(conn, cfg, monkeypatch):
+    a = _ready_watch(conn, url="https://mean.example/a")
+    b = _ready_watch(conn, url="https://mean.example/b")
+    dbmod.schedule_next(conn, a["id"], 0)
+    dbmod.schedule_next(conn, b["id"], 0)
+    fetched = []
+    monkeypatch.setattr(net, "fetch", lambda url: fetched.append(url) or FetchResult(
+        url=url, status="blocked", code=429, rung=0))
+    Scheduler(lambda: cfg, dbmod.path_of(conn)).tick_once()
+    assert len(fetched) == 1                    # the sibling waited out the block
+
+
+
+# ---- hash mode only ever diffs real pages --------------------------------------
+
+@pytest.mark.parametrize("bad", [
+    FetchResult(url="u", status="ok", code=200, rung=0,
+                text="<html><body>503 Service Unavailable</body></html>"),
+    FetchResult(url="u", status="ok", code=200, rung=0, shell=True,
+                text="<html><head>" + "<script>var a=1;</script>" * 80
+                     + "</head><body><div id=app></div></body></html>"),
+])
+def test_hash_watch_ignores_outage_and_shell_pages(conn, cfg, monkeypatch, bad):
+    """outage/skeleton in between two identical real pages = zero emails
+    (it used to be two: 'changed' to the outage, 'changed' back)."""
+    w = _ready_watch(conn, spec=HASH_SPEC)
+    sent = _sent(monkeypatch)
+    _fetch_ok(monkeypatch, _page("version 1"))
+    base = check_once(cfg, conn, w)["baseline_hash"]
+    monkeypatch.setattr(net, "fetch", lambda url: bad)
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["last_status"] == "unreal" and up["baseline_hash"] == base
+    assert up["last_shell"] == int(bad.shell)
+    _fetch_ok(monkeypatch, _page("version 1"))
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["last_status"] == "ok" and sent == []
+
+
+
+# ---- the watchdog lives outside the loop it watches -----------------------------
+
+class _FakeSched:
+    def __init__(self, alive=True, stopped=False, tick_started=None):
+        self._alive, self.stopped, self.tick_started = alive, stopped, tick_started
+
+    def is_alive(self):
+        return self._alive
+
+
+def test_health_monitor_runs_health_pass_without_scheduler(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    dbmod.set_spec(conn, w["id"], None, "needs_review", "cross-check failed")
+    HealthMonitor(lambda: cfg, dbmod.path_of(conn), None).tick_once()
+    assert len(sent) == 1 and "needs your review" in sent[0][0]
+
+
+def test_scheduler_tick_no_longer_runs_health(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    dbmod.set_spec(conn, w["id"], None, "needs_review", "x")
+    Scheduler(lambda: cfg, dbmod.path_of(conn)).tick_once()
+    assert sent == []
+
+
+def test_health_monitor_alerts_once_on_hung_tick_and_rearms(conn, cfg, monkeypatch):
+    import time as _time
+    sent = _sent(monkeypatch)
+    sched = _FakeSched(tick_started=_time.monotonic() - 3600)
+    mon = HealthMonitor(lambda: cfg, dbmod.path_of(conn), sched)
+    mon.tick_once()
+    mon.tick_once()
+    assert len(sent) == 1 and "scheduler is stuck" in sent[0][0]
+    assert "running for 60 min" in sent[0][1]
+    sched.tick_started = None                           # the tick finished
+    mon.tick_once()
+    sched.tick_started = _time.monotonic() - 3600       # hangs again: new episode
+    mon.tick_once()
+    assert len(sent) == 2
+
+
+def test_health_monitor_alerts_on_dead_scheduler(conn, cfg, monkeypatch):
+    sent = _sent(monkeypatch)
+    HealthMonitor(lambda: cfg, dbmod.path_of(conn), _FakeSched(alive=False)).tick_once()
+    assert len(sent) == 1 and "died" in sent[0][1]
+    sent.clear()                                        # a deliberate stop is silent
+    HealthMonitor(lambda: cfg, dbmod.path_of(conn),
+                  _FakeSched(alive=False, stopped=True)).tick_once()
+    assert sent == []
+
+
+def test_tick_polls_first_and_onboards_one_per_tick(conn, cfg, monkeypatch):
+    import watcher.scheduler as schedmod
+    p1 = dbmod.create_watch(conn, "https://a.example/1", "i", 1440, 0)
+    p2 = dbmod.create_watch(conn, "https://a.example/2", "i", 1440, 0)
+    due = _ready_watch(conn, url="https://b.example/p")
+    dbmod.schedule_next(conn, due["id"], 0)
+    order = []
+    monkeypatch.setattr(net, "fetch", lambda url: order.append(("check", url))
+                        or FetchResult(url=url, status="ok", code=200,
+                                       text=STOCK_HTML, rung=0))
+
+    def fake_onboard(cfg_, conn_, w):
+        order.append(("onboard", w["id"]))
+        return dbmod.set_spec(conn_, w["id"], json.dumps(SPEC), "ready")
+
+    monkeypatch.setattr(schedmod.onboard, "onboard", fake_onboard)
+    s = Scheduler(lambda: cfg, dbmod.path_of(conn))
+    s.tick_once()
+    assert order == [("check", due["url"]), ("onboard", p1["id"])]
+    s.tick_once()
+    assert ("onboard", p2["id"]) in order
+
+
+def test_set_spec_health_marker_is_atomic(conn):
+    w = _ready_watch(conn)
+    up = dbmod.set_spec(conn, w["id"], w["spec_json"], "needs_review", "x",
+                        health="needs_review")
+    assert up["status"] == "needs_review" and up["health_alert_kind"] == "needs_review"
+    up = dbmod.set_spec(conn, w["id"], w["spec_json"], "ready")
+    assert up["health_alert_kind"] == "needs_review"     # untouched when not passed
+
+
+
+def test_health_pass_never_clears_a_marker_it_did_not_see(conn, cfg, monkeypatch):
+    """Snapshot race: the scheduler marks needs_review (already emailed)
+    after the monitor listed the watch as healthy — the monitor must not
+    erase that marker, or the next pass emails the same episode again."""
+    sent = _sent(monkeypatch)
+    w = _ready_watch(conn)
+    _set_watch(conn, w["id"], last_check_at=dbmod.now_iso())
+    real_list = dbmod.list_watches
+
+    def racing_list(c):
+        rows = real_list(c)                  # snapshot: ready, healthy
+        dbmod.set_spec(conn, w["id"], w["spec_json"], "needs_review", "refit failed",
+                       health="needs_review")
+        for r in rows:
+            r["health_alert_kind"] = "blind_streak"   # what the snapshot believed
+        return rows
+
+    monkeypatch.setattr(dbmod, "list_watches", racing_list)
+    health_pass(cfg, conn)
+    monkeypatch.setattr(dbmod, "list_watches", real_list)
+    assert dbmod.get_watch(conn, w["id"])["health_alert_kind"] == "needs_review"
+    health_pass(cfg, conn)
+    assert sent == []

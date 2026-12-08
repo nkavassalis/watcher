@@ -170,7 +170,7 @@ def test_js_shell_escalates_to_browser_rung(patch_get, monkeypatch):
     import watcher
     patch_get["queue"] = [FakeResp(200, SHELL_HTML)]
     fake_browser = types.SimpleNamespace(
-        fetch_browser=lambda url, cfg, jar, intent=None: net.FetchResult(
+        fetch_browser=lambda url, cfg, jar, intent=None, **kw: net.FetchResult(
             url=url, status="ok", code=200,
             text="<html><body>" + "Delivered signed by JACOBS " * 40
                  + "</body></html>", rung=2))
@@ -196,3 +196,136 @@ def test_js_shell_falls_back_to_http_when_browser_missing(patch_get, monkeypatch
     _browser_on()
     res = net.fetch("https://cp.example/track")
     assert res.status == "ok" and res.rung == 0
+
+
+def test_rescue_is_onboarding_only(patch_get, monkeypatch):
+    """Invariant 4: the poll path never reaches rung 4. Only fetches inside
+    net.allow_rescue() (onboarding) may hand the browser the rescue."""
+    import sys
+    import types
+
+    import watcher
+    seen = []
+
+    def fake_fetch_browser(url, cfg, jar, intent=None, allow_rescue=False):
+        seen.append(allow_rescue)
+        return net.FetchResult(url=url, status="challenged", rung=2)
+
+    fake_browser = types.SimpleNamespace(fetch_browser=fake_fetch_browser)
+    monkeypatch.setitem(sys.modules, "watcher.browser", fake_browser)
+    monkeypatch.setattr(watcher, "browser", fake_browser, raising=False)
+    _browser_on()
+    patch_get["queue"] = [CHALLENGE, CHALLENGE]
+    net.fetch("https://cf.example/p")                    # poll path
+    with net.allow_rescue():
+        patch_get["queue"] = [CHALLENGE, CHALLENGE]
+        net.fetch("https://cf.example/p")                # onboarding
+    patch_get["queue"] = [CHALLENGE, CHALLENGE]
+    net.fetch("https://cf.example/p")                    # opt-in did not leak
+    assert seen == [False, True, False]
+
+
+def test_allow_rescue_is_thread_local():
+    import threading
+    out = []
+    with net.allow_rescue():
+        t = threading.Thread(target=lambda: out.append(net.rescue_allowed()))
+        t.start()
+        t.join()
+        assert net.rescue_allowed()
+    assert out == [False] and not net.rescue_allowed()
+
+
+
+def test_js_shell_falls_back_when_browser_errors(patch_get, monkeypatch):
+    """Browser installed but failing (no chromium binary, crash): the http
+    skeleton is returned flagged as a shell instead of an error row."""
+    import sys
+    import types
+
+    import watcher
+    fake_browser = types.SimpleNamespace(
+        fetch_browser=lambda url, cfg, jar, intent=None, **kw: net.FetchResult(
+            url=url, status="error", error="launch failed"))
+    monkeypatch.setitem(sys.modules, "watcher.browser", fake_browser)
+    monkeypatch.setattr(watcher, "browser", fake_browser, raising=False)
+    _browser_on()
+    patch_get["queue"] = [FakeResp(200, SHELL_HTML)]
+    res = net.fetch("https://cp.example/track")
+    assert res.status == "ok" and res.shell and res.rung == 0
+
+
+def test_challenge_browser_error_stays_an_error(patch_get, monkeypatch):
+    import sys
+    import types
+
+    import watcher
+    fake_browser = types.SimpleNamespace(
+        fetch_browser=lambda url, cfg, jar, intent=None, **kw: net.FetchResult(
+            url=url, status="error", error="launch failed"))
+    monkeypatch.setitem(sys.modules, "watcher.browser", fake_browser)
+    monkeypatch.setattr(watcher, "browser", fake_browser, raising=False)
+    _browser_on()
+    patch_get["queue"] = [CHALLENGE, CHALLENGE]
+    assert net.fetch("https://cf.example/p").status == "error"
+
+
+def test_reset_for_tests_clears_config():
+    net.configure({"fetch": {"timeout_seconds": 1}})
+    net.reset_for_tests()
+    assert net._cfg == {}
+
+
+
+class _SlowRaw:
+    """A server trickling 10 bytes per read, forever."""
+    def __init__(self, delay):
+        self.delay = delay
+
+    def read(self, n=-1, **kw):
+        import time as _t
+        _t.sleep(self.delay)
+        return b"x" * 10
+
+    def close(self):
+        pass
+
+
+def _real_response(raw, status=200):
+    import requests
+    r = requests.Response()
+    r.status_code = status
+    r.raw = raw
+    r.headers["content-type"] = "text/html; charset=utf-8"
+    r.encoding = "utf-8"
+    return r
+
+
+def test_trickling_server_hits_total_deadline(monkeypatch):
+    """requests' timeout is per read; a trickle must still end."""
+    net.reset_for_tests()
+    net.configure({"fetch": {"total_timeout_seconds": 0.3, "timeout_seconds": 5,
+                             "browser_enabled": False}})
+    monkeypatch.setattr(net.requests, "get",
+                        lambda url, **kw: _real_response(_SlowRaw(0.05)))
+    res = net.fetch("https://slow.example/")
+    assert res.status == "error" and "deadline" in res.error
+
+
+def test_streamed_body_is_read_and_size_capped(monkeypatch):
+    import io
+    net.reset_for_tests()
+    body = "<html><body>" + "real content " * 50 + "</body></html>"
+    net.configure({"fetch": {"browser_enabled": False}})
+    seen = {}
+
+    def get(url, **kw):
+        seen.update(kw)
+        return _real_response(io.BytesIO(body.encode()))
+
+    monkeypatch.setattr(net.requests, "get", get)
+    res = net.fetch("https://ok.example/")
+    assert res.status == "ok" and res.text == body and seen["stream"] is True
+    net.configure({"fetch": {"browser_enabled": False, "max_bytes": 100}})
+    res = net.fetch("https://ok.example/")
+    assert res.status == "error" and "larger than" in res.error

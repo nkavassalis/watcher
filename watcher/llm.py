@@ -18,6 +18,11 @@ class LLMError(Exception):
     pass
 
 
+class LLMBudgetError(LLMError):
+    """The model spent the whole reply budget thinking. Deterministic for a
+    given prompt + budget: retrying later cannot help, raising it can."""
+
+
 def _post(url: str, payload: dict, api_key: str, timeout: float, method: str = "POST") -> dict:
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -53,7 +58,9 @@ def resolve_model(cfg: dict) -> str:
 
 
 def chat(cfg: dict, messages: list[dict], *, temperature: float = 0.0,
-         max_tokens: int | None = None) -> str:
+         max_tokens: int | None = None, timeout: float | None = None) -> str:
+    """timeout overrides llm.timeout_seconds for this one call (the rescue
+    passes its remaining wall-clock budget so the cap is real)."""
     llm = cfg["llm"]
     base = llm["base_url"].rstrip("/")
     # thinking models spend the whole budget on their chain of thought and
@@ -68,7 +75,7 @@ def chat(cfg: dict, messages: list[dict], *, temperature: float = 0.0,
         "max_tokens": budget,
     }
     data = _post(base + "/chat/completions", payload, llm.get("api_key", ""),
-                 llm.get("timeout_seconds", 300))
+                 timeout if timeout is not None else llm.get("timeout_seconds", 300))
     try:
         choice = data["choices"][0]
         msg = choice["message"]
@@ -80,7 +87,7 @@ def chat(cfg: dict, messages: list[dict], *, temperature: float = 0.0,
     text = (msg.get("content") or msg.get("reasoning_content")
             or msg.get("reasoning") or "")
     if not text.strip() and choice.get("finish_reason") == "length":
-        raise LLMError(
+        raise LLMBudgetError(
             f"model exhausted the {budget}-token budget while thinking without "
             "answering — raise llm.max_tokens (thinking models need headroom)")
     return text
@@ -90,12 +97,13 @@ _JSON_RE = re.compile(r"\{.*\}", re.S)
 
 
 def chat_json(cfg: dict, messages: list[dict], *, temperature: float = 0.0,
-              max_tokens: int | None = None) -> dict:
+              max_tokens: int | None = None, timeout: float | None = None) -> dict:
     """Chat + extract the first JSON object. Raises LLMError on garbage.
     max_tokens=None defers to llm.max_tokens — do NOT reintroduce an explicit
     default here (scar 2026-12-08: a hardcoded 1200 silently overrode the
     config and starved a thinking model into an empty answer)."""
-    text = chat(cfg, messages, temperature=temperature, max_tokens=max_tokens)
+    text = chat(cfg, messages, temperature=temperature, max_tokens=max_tokens,
+                timeout=timeout)
     m = _JSON_RE.search(text or "")
     if not m:
         raise LLMError(f"no JSON object in model reply: {text[:200]!r}")

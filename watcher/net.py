@@ -13,7 +13,9 @@ single-request semantics.
 """
 from __future__ import annotations
 
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -32,6 +34,27 @@ _last_browser_launch: dict[str, float] = {}   # host -> monotonic of last rung-2
 _cfg: dict = {}
 
 
+_local = threading.local()                    # per-thread: rung-4 rescue opt-in
+
+
+@contextmanager
+def allow_rescue():
+    """Enable rung 4 (the LLM rescue) for fetches inside this block, on this
+    thread only. Onboarding opts in; the poll path never does, so a challenged
+    poll costs zero LLM calls (invariant 4). Thread-local because the web
+    thread (check-now) and the scheduler thread fetch concurrently."""
+    prev = getattr(_local, "rescue", False)
+    _local.rescue = True
+    try:
+        yield
+    finally:
+        _local.rescue = prev
+
+
+def rescue_allowed() -> bool:
+    return getattr(_local, "rescue", False)
+
+
 def configure(cfg: dict) -> None:
     """cfg is the whole app config; fetch/browser read from it."""
     global _cfg
@@ -39,6 +62,7 @@ def configure(cfg: dict) -> None:
 
 
 def reset_for_tests() -> None:
+    global _cfg
     _jar.clear()
     _last_browser_launch.clear()
     _cfg = {}
@@ -94,14 +118,40 @@ def _headers(extra: dict | None = None) -> dict:
     return h
 
 
+def _read_body(resp, deadline: float, max_bytes: int) -> None:
+    """Download a streamed body against a TOTAL wall-clock deadline. requests'
+    timeout bounds each socket read, so a server trickling a byte every few
+    seconds could hold the scheduler thread forever. Fakes in tests are not
+    requests.Response objects and skip this (their .text is already there)."""
+    if not isinstance(resp, requests.Response):
+        return
+    chunks, size = [], 0
+    try:
+        for chunk in resp.iter_content(65536):
+            chunks.append(chunk)
+            size += len(chunk)
+            if time.monotonic() > deadline:
+                raise requests.Timeout("page download exceeded the total deadline")
+            if size > max_bytes:
+                raise requests.RequestException(f"page larger than {max_bytes} bytes")
+    finally:
+        resp.close()
+    resp._content = b"".join(chunks)      # .text/.content now read from memory
+    resp._content_consumed = True
+
+
 def _http_get(url: str, headers: dict, timeout: float):
     """One requests.get with the host's cookies attached (the seam for tests)."""
     host = host_of(url)
-    kw: dict = {"headers": headers, "timeout": timeout, "allow_redirects": True}
+    fcfg = _cfg.get("fetch", {})
+    deadline = time.monotonic() + fcfg.get("total_timeout_seconds", 60)
+    kw: dict = {"headers": headers, "timeout": timeout, "allow_redirects": True,
+                "stream": True}
     ck = _cookies_for(host)
     if ck:
         kw["cookies"] = ck
     resp = requests.get(url, **kw)
+    _read_body(resp, deadline, fcfg.get("max_bytes", 10_000_000))
     _store_cookies(host, resp)
     return resp
 
@@ -249,4 +299,9 @@ def fetch(url: str) -> FetchResult:
     if now - _last_browser_launch.get(host, -1e9) < cooldown:
         return result                      # rung-2 cooldown: a stuck site can't fork a browser per second
     _last_browser_launch[host] = now
-    return browser.fetch_browser(url, _cfg, _jar)
+    rendered = browser.fetch_browser(url, _cfg, _jar, allow_rescue=rescue_allowed())
+    if not rendered.ok and result.ok:
+        # the browser failed on a JS shell: the http skeleton (flagged shell)
+        # still beats an error row — the health watchdog speaks up about it
+        return result
+    return rendered

@@ -168,20 +168,134 @@ def test_onboard_legacy_name_equals_url_gets_replaced(conn, monkeypatch):
     assert up["name"] == "Double X — back in stock"
 
 
-def test_onboard_fetch_failure_needs_review(conn, monkeypatch):
+def _exhaust_retries(conn, wid):
+    conn.execute("UPDATE watches SET onboard_attempts=? WHERE id=?",
+                 (len(onboard.RETRY_BACKOFF_MINUTES), wid))
+    conn.commit()
+    return dbmod.get_watch(conn, wid)
+
+
+def test_onboard_transient_fetch_failure_retries_with_backoff(conn, monkeypatch):
+    """A challenge/timeout while adding a watch is not fatal: waiting IS the
+    retry. The watch stays pending, the next attempt is scheduled out."""
     w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
     _fake_fetch(monkeypatch, FetchResult(url="u", status="challenged", code=403, rung=1))
     up = onboard.onboard({"llm": {}}, conn, dbmod.get_watch(conn, w["id"]))
-    assert up["status"] == "needs_review"
-    assert "could not fetch" in up["onboard_error"]
+    assert up["status"] == "pending" and up["onboard_attempts"] == 1
+    assert up["next_check_at"] > dbmod.iso_plus(14)
+    assert dbmod.pending_onboarding(conn) == []          # backoff honoured
+    row = dbmod.list_checks(conn, w["id"])[0]
+    assert row["status"] == "challenged" and "retrying in 15 min" in row["detail"]
+    # second failure doubles the wait
+    up = onboard.onboard({"llm": {}}, conn, up)
+    assert up["onboard_attempts"] == 2 and up["next_check_at"] > dbmod.iso_plus(29)
+
+
+def test_onboard_fetch_failure_needs_review_after_retries(conn, monkeypatch):
+    w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
+    _fake_fetch(monkeypatch, FetchResult(url="u", status="challenged", code=403, rung=1))
+    up = onboard.onboard({"llm": {}}, conn, _exhaust_retries(conn, w["id"]))
+    assert up["status"] == "needs_review" and up["onboard_attempts"] == 0
+    assert "could not fetch" in up["onboard_error"] and "gave up" in up["onboard_error"]
     assert dbmod.list_checks(conn, w["id"])[0]["status"] == "challenged"
 
 
-def test_onboard_llm_failure_needs_review(conn, monkeypatch):
+def test_onboard_llm_outage_retries_then_needs_review(conn, monkeypatch):
     w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
     _fake_fetch(monkeypatch, FetchResult(url="u", status="ok", code=200,
                                          text=STOCK_HTML, rung=0))
-    _script_llm(monkeypatch, [llm.LLMError("unreachable")])
+    calls = _script_llm(monkeypatch, [llm.LLMError("unreachable")])
+    cfg = {"llm": {"max_html_chars": 4000}}
+    up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "pending" and up["onboard_attempts"] == 1
+    up = onboard.onboard(cfg, conn, _exhaust_retries(conn, w["id"]))
+    assert up["status"] == "needs_review" and "unreachable" in up["onboard_error"]
+    assert calls["n"] == 4                               # 2 per attempt, bounded
+
+
+def test_onboard_deterministic_failures_do_not_retry(conn, monkeypatch):
+    """A cross-check failure or a starved thinking model gives the same answer
+    next time: straight to needs_review, no LLM burn on a retry loop."""
+    cfg = {"llm": {"max_html_chars": 4000}}
+    for replies in ([dict(GOOD_SPEC, current_met=True)] * 2,
+                    [llm.LLMBudgetError("exhausted the budget")]):
+        w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
+        _fake_fetch(monkeypatch, FetchResult(url="u", status="ok", code=200,
+                                             text=STOCK_HTML, rung=0))
+        _script_llm(monkeypatch, replies)
+        up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
+        assert up["status"] == "needs_review", replies
+
+
+def test_onboard_success_resets_hash_baseline(conn, monkeypatch):
+    """A url edit / re-fit fits a NEW detector: the old page's fingerprint
+    must not survive, or the first poll is a false 'changed' email."""
+    w = dbmod.create_watch(conn, "https://x.example/p", "any change", 1440, 1)
+    conn.execute("UPDATE watches SET baseline_hash='old-page-fingerprint' WHERE id=?",
+                 (w["id"],))
+    conn.commit()
+    _fake_fetch(monkeypatch, FetchResult(url="u", status="ok", code=200,
+                                         text=STOCK_HTML, rung=0))
+    _script_llm(monkeypatch, [GOOD_SPEC])
     up = onboard.onboard({"llm": {"max_html_chars": 4000}}, conn,
                          dbmod.get_watch(conn, w["id"]))
-    assert up["status"] == "needs_review" and "unreachable" in up["onboard_error"]
+    assert up["status"] == "ready" and up["baseline_hash"] is None
+
+
+def test_onboard_fetch_may_use_rescue(conn, monkeypatch):
+    w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
+    flags = []
+    monkeypatch.setattr(net, "fetch", lambda url: flags.append(net.rescue_allowed())
+                        or FetchResult(url=url, status="ok", code=200,
+                                       text=STOCK_HTML, rung=0))
+    _script_llm(monkeypatch, [GOOD_SPEC])
+    onboard.onboard({"llm": {"max_html_chars": 4000}}, conn,
+                    dbmod.get_watch(conn, w["id"]))
+    assert flags == [True] and not net.rescue_allowed()
+
+
+
+def test_cross_check_rejects_spec_blind_on_day_one(monkeypatch):
+    """Model says NOT met and we agree — but only because nothing matches.
+    That detector is blind from the start; it gets a correction round."""
+    blind = dict(GOOD_SPEC, absent=["Temporarily unavailable"])
+    calls = _script_llm(monkeypatch, [blind, GOOD_SPEC])
+    spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
+                                       "https://x.example/p", "back in stock", STOCK_HTML)
+    assert err is None and calls["n"] == 2
+    assert "none of your absent needles" in calls["prompts"][1]
+    assert spec["absent"] == ["Out of stock"]
+
+
+def test_cross_check_rejects_code_only_needles(monkeypatch):
+    html = STOCK_HTML.replace("<body>", "<body><script>var t={sold:'Sold out'}</script>")
+    theme = dict(GOOD_SPEC, absent=["Sold out"])
+    calls = _script_llm(monkeypatch, [theme, theme])
+    spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
+                                       "https://x.example/p", "back in stock", html)
+    assert spec is None and "JavaScript" in err and calls["n"] == 2
+
+
+def test_cross_check_accepts_met_spec_without_absent_hits(monkeypatch):
+    """When the condition IS met the absent needles are rightly missing."""
+    restock = STOCK_HTML.replace("OutOfStock", "InStock").replace(
+        "Out of stock", "In stock")
+    _script_llm(monkeypatch, [dict(GOOD_SPEC, current_met=True)])
+    spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
+                                       "https://x.example/p", "back in stock", restock)
+    assert err is None and spec is not None
+
+
+
+def test_hash_spec_skips_current_met_cross_check(monkeypatch):
+    """A hash spec has no baseline at fit time, so it is never 'met' locally;
+    a model answering current_met=true (or omitting it) must not fail."""
+    for pred in (True, False, None):
+        reply = {"mode": "hash", "notes": "any change", "name": "Page"}
+        if pred is not None:
+            reply["current_met"] = pred
+        calls = _script_llm(monkeypatch, [reply])
+        spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
+                                           "https://x.example/p", "any change",
+                                           STOCK_HTML)
+        assert err is None and spec["mode"] == "hash" and calls["n"] == 1, pred

@@ -34,7 +34,9 @@ watcher/llm.py          OpenAI-compatible chat client (urllib only); JSON extrac
 watcher/evaluate.py     spec validation + deterministic evaluation (imports NO llm)
 watcher/onboard.py      URL+intent -> spec, with the current_met cross-check
 watcher/notify.py       Gmail send, sparky-style (stored OAuth, no SDK)
-watcher/scheduler.py    in-process thread: onboarding + due checks; check_once()
+watcher/scheduler.py    in-process threads: Scheduler (due checks, then <=1
+                        onboarding per tick; check_once()) + HealthMonitor
+                        (health_pass + scheduler-heartbeat stall alarm)
 watcher/web.py          Flask factory, thin routes, input hygiene, JSON-only errors
 watcher/templates/      one template; watcher/static/ one JS + one CSS
 tests/                  hermetic tier + `-m ui` Playwright tier
@@ -66,12 +68,13 @@ bind, `/api/health` ok, graination watch onboarded + polled.
 ## How to run the tests
 
 ```bash
-.venv/bin/python -m pytest              # hermetic tier: 138 pass, 1 skip (theme)
+.venv/bin/python -m pytest              # hermetic tier: 186 pass, 1 skip (theme)
 .venv/bin/python -m pytest -m ui        # browser tier: 8 pass; needs port 8177 free
 .venv/bin/ruff check .                  # clean
 ```
 
-Current state (2026-12-08): 138 hermetic + 8 browser tests, all passing on
+Current state (2026-12-08, after the 9-PR review fix stack): 186 hermetic +
+8 browser tests, all passing on
 Python 3.12.3 / Flask 3.1 / Playwright 1.63 (pinned). The ui tier boots the
 real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 — no third party is contacted by either tier.
@@ -87,15 +90,27 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   `current_met` for the page as it is NOW; we evaluate the spec ourselves and
   a disagreement gets one feedback round, then `needs_review`. Without it a
   confidently wrong spec silently watches nothing. This caught real design
-  risk in testing; do not remove it to "reduce latency".
+  risk in testing; do not remove it to "reduce latency". Agreement alone is
+  not enough (review 2026-12-08 — agreeing on "not met" proved nothing when
+  no needle matched): a spec predicted NOT met must have ≥1 absent needle on
+  the page now (else it is blind on day one), and no hit needle may occur
+  only inside non-JSON-LD `<script>`/`<style>` (`evaluate.code_only_hits` —
+  theme translation tables carry "Sold out" on every page). Both are
+  feedback rounds, not new LLM calls. Condition specs need ≥1 `present`
+  needle: a disappearance-only spec fires on any outage/redesign page.
 - **Specs are literal strings only** — `present`/`absent` needles + `mode:
   hash`. No regex, no CSS selectors, no model-supplied code. The haystack is
   raw HTML + normalized visible text, so JSON-LD signals
   (`schema.org/OutOfStock`) are matchable — that's what the graination
   onboarding picked on the live run (2026-11-15, verified).
 - **Edge-triggered email** (condition specs): one email per transition into
-  `changed` (`last_status != 'changed'`), not per poll; hash specs email on
-  every change. Otherwise a restocked page emails daily forever.
+  `changed`, not per poll; hash specs email on every change. Otherwise a
+  restocked page emails daily forever. The edge is measured against
+  `db.last_verdict()` — the last check that actually *evaluated* the page
+  (`ok`/`changed`) — never `watches.last_status`, which errors, challenges,
+  outages and suspect rows also overwrite (scar 2026-12-08 review: in stock →
+  one timeout → in stock re-sent the alert). Onboarding's "detector fitted"
+  `ok` row re-arms it on purpose.
 - **Challenge ≠ block**: a bot challenge is a machine problem — waiting IS
   the retry, so challenged keeps the user interval and counts as ONE attempt
   (rung-1 retry returns as-is). 403/429 without a challenge signature is a
@@ -142,6 +157,12 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   onboarding pass picks up like a pending watch. Outage/bot-wall 200s
   (`net.looks_unreal`: <300 chars of non-whitespace content, or an
   outage/interstitial signature in the head) record `unreal` and NEVER count —
+  and two strikes means two *observations*: the second only counts once the
+  first sighting of the trailing suspect run is ≥ min(interval, 60 min) old
+  (`db.suspect_streak_start`; a double-click on check-now used to fire a
+  re-fit). `check_once` is serialized per watch (in-process lock) and works on
+  a fresh row read under the lock, so check-now racing the scheduler can't
+  double-email or double-strike —
   a page outage must not burn the detector or fire an LLM call. The re-fit
   itself refuses to fit a spec to an unreal page ("NEW bot check or outage"
   alert instead), keeps the OLD spec on every failure path, and — Nick's rule
@@ -158,12 +179,25 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   chars but < 300 chars of visible text = a client-side-rendered shell →
   `fetch_http` reports `needs_browser`, the ladder climbs to the browser
   rungs, and the caller falls back to the shell result (honest rung in the
-  checks table) when the browser is disabled/unavailable/cooldown. Distinct
+  checks table) when the browser is disabled/unavailable/cooldown **or
+  errors**. A skeleton is never judged as the page: a blind verdict on a
+  shell records `unreal` (never a staleness strike — it used to drive an LLM
+  re-fit fitted to the skeleton), onboarding and re-fits refuse to fit to
+  one, and every evaluated row records `shell=` so `shell_only` fires for
+  condition watches too. A browser-rendered page is re-checked with
+  `looks_shell`. Distinct
   from `looks_unreal` (tiny HTML or outage/bot-wall signatures), which is
   about not counting garbage against a detector.
 - **Watch health watchdog (the watchdog's mouth).** Every state in which a
   watch *cannot possibly fire* emails exactly once per episode —
-  `health_pass()` runs every scheduler tick, is deterministic/LLM-free, and
+  `health_pass()` runs on its OWN thread (`HealthMonitor`, every
+  `scheduler.health_seconds`, own connection), NOT inside the scheduler tick
+  (review 2026-12-08: a hung tick silenced the alarms meant to report it). The
+  monitor also watches the scheduler heartbeat and emails once if a tick runs
+  longer than `scheduler.stall_minutes` (45) or the thread dies. Marker writes
+  are compare-and-set (`mark_health(expect=)`) and the "already emailed"
+  marker is written in the same statement as the status (`set_spec(health=)`)
+  because two threads now touch it. It is deterministic/LLM-free, and
   edge-triggers via `watches.health_alert_kind` (re-arms when the watch
   recovers; re-fires on the next episode). Ailments: `needs_review` (any
   path that lands it there — onboarding failure included; scar 2026-12-08:
@@ -185,7 +219,12 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 1. All SQL in `db.py`; routes thin, no SQL in `web.py`. (convention, review)
 2. `/api/*` errors are JSON, never HTML 500. `test_errors_under_api_are_json`
 3. `record_check()` is THE one place a check outcome is written. (review)
-4. Poll path makes zero LLM calls. `test_periodic_check_makes_zero_llm_calls`
+4. Poll path makes zero LLM calls. `test_periodic_check_makes_zero_llm_calls`,
+   `test_rescue_is_onboarding_only` — the rung-4 rescue is the one LLM call
+   reachable from `net.fetch`, so it is opt-in per thread via
+   `net.allow_rescue()`, which only onboarding enters (it used to fire on
+   every challenged poll; review 2026-12-08). A challenged poll stops at
+   rung 3 and records `challenged`.
    — re-scoped 2026-11-15 with auto re-fit: suspect/stale/cooldown branches
    are all zero-LLM tested; a `stale` event hands off to exactly ONE bounded
    onboarding cycle and the 24h cooldown caps the burn.
@@ -198,14 +237,23 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
    `test_db.py`, `test_scheduler.py`
 8. `evaluate.py` must never import `llm` or `browser`. (review — the token
    discipline test is the mechanical backstop)
-9. One SQLite connection per thread; the scheduler opens its own. (review)
+9. One SQLite connection per thread; the scheduler and the health monitor
+   each open their own. (review)
+   Fetches have a TOTAL download deadline (`fetch.total_timeout_seconds`, 60)
+   and a size cap (`fetch.max_bytes`): requests' timeout is per read, so a
+   trickling server could hold a tick forever. `test_trickling_server_hits_total_deadline`
 10. Frontend contract: every `$()` id in app.js exists in the template; every
     `data-act` has a handler; overlays ship hidden; innerHTML only with
     `esc()`. `test_ui_contract.py` — wire it, never weaken it.
 11. Email is edge-triggered for condition specs. `test_change_triggers_once_email_on_transition`
 12. Editing url/intent always resets the watch to `pending` (spec was fitted
-    to the old page). `test_update_fields_and_reonboard_trigger`,
-    `test_edit_watch_sheet` (browser tier)
+    to the old page) — but only a REAL change does: the edit sheet always
+    sends both fields, and a rename/retime must keep the detector. A new
+    detector starts a new hash baseline (`set_spec(clear_baseline=True)` on
+    onboarding success). Resuming a watch with no spec re-fits it; resuming
+    a pending/refitting watch is a 409. `test_update_fields_and_reonboard_trigger`,
+    `test_edit_sheet_save_without_url_change_keeps_detector`,
+    `test_onboard_success_resets_hash_baseline`, `test_edit_watch_sheet` (browser tier)
 13. Check verdicts read as sentences (`not yet — still shows: …`,
     `yes — found: …`); raw needles stay in `matched_json`, never in the row
     text alone. (review — `test_ui_real` asserts the labelled row)
@@ -255,17 +303,36 @@ reasoning trace (`agent-egress-defense` doctrine).
   if it ever bites.
 - The manual **check-now** route runs the fetch ladder synchronously in the
   request thread — with the browser rungs enabled against a slow site it can
-  block that request for ~90 s (browser timeout + settle + rescue caps).
+  block that request for ~50 s (browser timeout + settle; no rescue on polls).
+- `rescue_wall_seconds` (45) now bounds each rescue LLM call too (the call
+  gets the remaining budget as its timeout). A thinking model that needs
+  longer than that per step just gives up — raise the knob, don't remove it.
 - Rungs 2-4 (browser ladder) have never fired against a real live challenge —
   see Unverified. Treat "browser rung works" as test-proven only.
 - Cookie jar + browser cooldown are in-memory: a restart re-learns cookies.
   Persisting the jar to the DB is the obvious next step if challenges bite.
-- No retry-path audit yet for `needs_review` (a human must click re-fit);
-  acceptable for single-user, but there's no "retry onboarding nightly".
+- **Onboarding retries transient failures** (review 2026-12-08: one timeout
+  or challenge while adding a watch used to land it in `needs_review` for
+  good): fetch failures, outage/bot-wall pages on re-fit, JS skeletons, and
+  an unreachable LLM keep the status (`pending`/`refitting`, old spec kept)
+  and retry on `onboard.RETRY_BACKOFF_MINUTES` (15/30/60/120/240 — ~7.75 h)
+  via `next_check_at` + `watches.onboard_attempts`; only then `needs_review`.
+  Deterministic failures (cross-check, invalid spec, `LLMBudgetError`) go
+  straight to `needs_review` — retrying them only burns tokens. Re-fit
+  health alarms key off an *overdue* attempt, not the age of the re-fit.
+  Once in `needs_review`, a human still clicks re-fit (no nightly retry).
 - `checks` history prunes to 500/watch; no UI pagination (fine at this scale).
 - Gmail send is fire-and-forget: no retry queue if the network is down at
   trigger moment (the detail records `EMAIL FAILED`; the check itself is kept).
 - Interval select is fixed options; arbitrary cron-like schedules not built.
+- **Hash mode only diffs real pages**: an outage/bot-wall 200 (`looks_unreal`)
+  or a JS skeleton records `unreal`, emails nothing and leaves the baseline
+  alone (it used to email "changed" into the outage and again out of it).
+  Cost: a genuinely tiny page (< 300 non-whitespace chars of HTML) can't be
+  hash-watched — `blind_streak` says so after 5 polls. Hash specs skip the
+  `current_met` comparison (never "met" without a baseline). Hash mode still
+  fires on any visible-text churn (timestamps, rotating "recommended"
+  blocks) — inherent; the prompt reserves it for "any change" intents.
 
 ## Testing limitations / unverified
 

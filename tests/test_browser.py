@@ -206,3 +206,35 @@ def test_stuck_detection():
     assert browser._looks_stuck("ok", "verify you are human", "x" * 9999)
     assert browser._looks_stuck("ok", "fine", "tiny")          # suspiciously small DOM
     assert not browser._looks_stuck("Product", "In stock", "x" * 9999)
+
+
+def test_rescue_passes_remaining_wall_budget_as_llm_timeout(monkeypatch):
+    """The wall cap bounds each LLM call, not just the gaps between calls."""
+    page = FakePage(["Accept cookies"])
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(browser.time, "monotonic", lambda: clock["t"])
+    timeouts = []
+
+    def slow_chat_json(cfg, messages, **kw):
+        timeouts.append(kw.get("timeout"))
+        clock["t"] += 30                       # each call eats 30 s of wall clock
+        return {"action": "wait", "seconds": 0}
+
+    monkeypatch.setattr(llm, "chat_json", slow_chat_json)
+    assert browser.rescue(page, CFG) == "gave_up"
+    assert timeouts == [45, 15]                # second call gets only what is left
+
+
+def test_llm_chat_timeout_override(monkeypatch):
+    seen = {}
+
+    def fake_post(url, payload, api_key, timeout, method="POST"):
+        seen["timeout"] = timeout
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    monkeypatch.setattr(llm, "_post", fake_post)
+    cfg = {"llm": {"base_url": "http://x/v1", "model": "m", "timeout_seconds": 300}}
+    llm.chat(cfg, [], timeout=12)
+    assert seen["timeout"] == 12
+    llm.chat(cfg, [])
+    assert seen["timeout"] == 300

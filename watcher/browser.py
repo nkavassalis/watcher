@@ -23,7 +23,7 @@ import time
 from playwright.sync_api import sync_playwright
 
 from . import llm
-from .net import FetchResult, _cookies_for, host_of
+from .net import FetchResult, _cookies_for, host_of, looks_shell
 
 MODAL_PATTERNS = [
     r"accept( all )?cookies", r"^i agree$", r"got it", r"continue as guest",
@@ -136,10 +136,15 @@ def rescue(page, cfg: dict, intent: str | None = None) -> str:
     start = time.monotonic()
     snap = snapshot(page)
     for _ in range(max_steps):
-        if time.monotonic() - start > wall:
+        remaining = wall - (time.monotonic() - start)
+        if remaining <= 0:
             return "gave_up"
         try:
-            action = llm.chat_json(cfg, _rescue_prompt(snap, intent))
+            # the wall cap must bound the CALL, not just the gaps between
+            # calls: a thinking model at the 300 s llm timeout would otherwise
+            # stretch a "45 s" rescue to 20 minutes
+            action = llm.chat_json(cfg, _rescue_prompt(snap, intent),
+                                   timeout=max(1.0, remaining))
             # no explicit max_tokens: thinking models spend the budget on
             # reasoning first; a starved rescue silently gives up
         except llm.LLMError:
@@ -173,8 +178,11 @@ def rescue(page, cfg: dict, intent: str | None = None) -> str:
 
 # ---- rung 2: persistent-context browser ---------------------------------------------
 
-def fetch_browser(url: str, cfg: dict, jar: dict, intent: str | None = None) -> FetchResult:
-    """Open the URL in a persistent per-host context; climb rungs 3-4 if needed.
+def fetch_browser(url: str, cfg: dict, jar: dict, intent: str | None = None,
+                  allow_rescue: bool = False) -> FetchResult:
+    """Open the URL in a persistent per-host context; climb rung 3, and rung 4
+    (the LLM rescue) only when allow_rescue — onboarding passes it, the poll
+    path never does (invariant 4: zero LLM calls on the poll path).
     Never raises."""
     fcfg = cfg["fetch"]
     host = host_of(url)
@@ -215,13 +223,16 @@ def fetch_browser(url: str, cfg: dict, jar: dict, intent: str | None = None) -> 
                     title = page.title() or ""
                     body = page.inner_text("body") if not _looks_stuck(title, "", content) else ""
                     if _looks_stuck(title, body, content):
-                        if rescue(page, cfg, intent) == "ok":   # rung 4
+                        if allow_rescue and rescue(page, cfg, intent) == "ok":   # rung 4
                             rung = 4
                             content = page.content()
                         else:
                             ctx.close()
                             return FetchResult(url=url, status="challenged", rung=2,
-                                               error="still challenged after rescue")
+                                               error="still challenged after rescue"
+                                               if allow_rescue else
+                                               "still challenged (rescue is "
+                                               "onboarding-only)")
                     # harvest cookies back into the jar
                     try:
                         for c in ctx.cookies():
@@ -230,7 +241,7 @@ def fetch_browser(url: str, cfg: dict, jar: dict, intent: str | None = None) -> 
                         pass
                     ctx.close()
                     return FetchResult(url=url, status="ok", code=200, text=content,
-                                       rung=rung)
+                                       rung=rung, shell=looks_shell(content))
                 except Exception as e:
                     last_err = f"browser error: {e}"
                     try:

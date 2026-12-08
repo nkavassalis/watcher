@@ -106,6 +106,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE watches ADD COLUMN health_alert_kind TEXT")
     if "health_alert_at" not in cols:
         conn.execute("ALTER TABLE watches ADD COLUMN health_alert_at TEXT")
+    if "onboard_attempts" not in cols:
+        conn.execute(
+            "ALTER TABLE watches ADD COLUMN onboard_attempts INTEGER NOT NULL DEFAULT 0")
     if "last_shell" not in cols:
         conn.execute(
             "ALTER TABLE watches ADD COLUMN last_shell INTEGER NOT NULL DEFAULT 0")
@@ -162,13 +165,28 @@ def delete_watch(conn: sqlite3.Connection, watch_id: int) -> bool:
     return cur.rowcount > 0
 
 
+_UNSET = object()
+
+
 def set_spec(conn: sqlite3.Connection, watch_id: int, spec_json: str | None,
-             status: str, error: str | None = None) -> dict | None:
-    """Onboarding outcome: ready with a spec, or needs_review with the reason."""
+             status: str, error: str | None = None, *,
+             clear_baseline: bool = False, health=_UNSET) -> dict | None:
+    """Onboarding outcome: ready with a spec, or needs_review with the reason.
+    clear_baseline drops the hash-mode fingerprint: a freshly fitted detector
+    must not compare the page against a fingerprint taken of a different url
+    (or under a different spec) — that read as an instant false "changed"."""
     conn.execute(
-        "UPDATE watches SET spec_json=?, status=?, onboard_error=?, updated_at=?"
+        "UPDATE watches SET spec_json=?, status=?, onboard_error=?, updated_at=?,"
+        " onboard_attempts=0,"
+        " baseline_hash=CASE WHEN ? THEN NULL ELSE baseline_hash END"
         " WHERE id=?",
-        (spec_json, status, error, now_iso(), watch_id))
+        (spec_json, status, error, now_iso(), int(clear_baseline), watch_id))
+    if health is not _UNSET:
+        # same transaction as the status change: the watchdog thread must
+        # never see 'needs_review' without the "already emailed" marker
+        conn.execute(
+            "UPDATE watches SET health_alert_kind=?, health_alert_at=? WHERE id=?",
+            (health, now_iso() if health else None, watch_id))
     conn.commit()
     return get_watch(conn, watch_id)
 
@@ -187,13 +205,27 @@ def due_watches(conn: sqlite3.Connection, now: str) -> list[dict]:
     return out
 
 
-def pending_onboarding(conn: sqlite3.Connection) -> list[dict]:
+def pending_onboarding(conn: sqlite3.Connection, now: str | None = None) -> list[dict]:
     # 'refitting' = auto re-fit queued by the staleness two-strike; the old
-    # spec stays in place until the new one validates
+    # spec stays in place until the new one validates. next_check_at gates
+    # the transient-failure retry backoff (note_onboard_retry).
     rows = conn.execute(
         "SELECT * FROM watches WHERE status IN ('pending','refitting')"
-        " ORDER BY created_at, id").fetchall()
+        " AND (next_check_at IS NULL OR next_check_at <= ?)"
+        " ORDER BY created_at, id", (now or now_iso(),)).fetchall()
     return [dict(r) for r in rows]
+
+
+def note_onboard_retry(conn: sqlite3.Connection, watch_id: int, minutes: float) -> int:
+    """A transient onboarding failure: keep the status (pending/refitting —
+    the old spec survives a re-fit), count the attempt, retry after a
+    backoff. Returns the new attempt count."""
+    conn.execute(
+        "UPDATE watches SET onboard_attempts=onboard_attempts+1, next_check_at=?,"
+        " updated_at=? WHERE id=?", (iso_plus(minutes), now_iso(), watch_id))
+    conn.commit()
+    return conn.execute("SELECT onboard_attempts FROM watches WHERE id=?",
+                        (watch_id,)).fetchone()["onboard_attempts"]
 
 
 def last_check_status(conn: sqlite3.Connection, watch_id: int) -> str | None:
@@ -205,12 +237,42 @@ def last_check_status(conn: sqlite3.Connection, watch_id: int) -> str | None:
     return row["status"] if row else None
 
 
+def last_verdict(conn: sqlite3.Connection, watch_id: int) -> str | None:
+    """Status of the most recent check that actually EVALUATED the page
+    ('ok' or 'changed'). The condition edge trigger keys off this, not
+    watches.last_status: an error, challenge, block, outage page or suspect
+    row says nothing about the condition, so it must not re-arm the trigger
+    (scar 2026-12-08 review: in stock -> one timeout -> in stock sent a
+    second "back in stock" email). Onboarding's 'detector fitted' row is an
+    'ok' and deliberately re-arms: a freshly fitted detector reports anew."""
+    row = conn.execute(
+        "SELECT status FROM checks WHERE watch_id=? AND status IN ('ok','changed')"
+        " ORDER BY id DESC LIMIT 1", (watch_id,)).fetchone()
+    return row["status"] if row else None
+
+
+def suspect_streak_start(conn: sqlite3.Connection, watch_id: int) -> str | None:
+    """Timestamp of the OLDEST row in the trailing run of 'suspect' checks, or
+    None when the latest check is not a suspect. The two-strike rule needs the
+    first blind sighting's age: two blind checks a second apart (a double-click
+    on check-now) are one observation, not two."""
+    start = None
+    for r in conn.execute(
+            "SELECT status, ts FROM checks WHERE watch_id=? ORDER BY id DESC LIMIT 50",
+            (watch_id,)):
+        if r["status"] != "suspect":
+            break
+        start = r["ts"]
+    return start
+
+
 def mark_refitting(conn: sqlite3.Connection, watch_id: int) -> None:
     """Queue an auto re-fit: keeps spec_json (a blind detector beats no
     detector if the re-fit fails) and stamps the cooldown clock."""
     conn.execute(
-        "UPDATE watches SET status='refitting', auto_refit_at=?, updated_at=?"
-        " WHERE id=?", (now_iso(), now_iso(), watch_id))
+        "UPDATE watches SET status='refitting', auto_refit_at=?, updated_at=?,"
+        " next_check_at=?, onboard_attempts=0"
+        " WHERE id=?", (now_iso(), now_iso(), now_iso(), watch_id))
     conn.commit()
 
 
@@ -257,14 +319,21 @@ def recent_check_statuses(conn: sqlite3.Connection, watch_id: int,
 
 
 def mark_health(conn: sqlite3.Connection, watch_id: int,
-                kind: str | None) -> None:
+                kind: str | None, expect=_UNSET) -> bool:
     """Record (or clear) the last-reported health ailment — the edge-trigger
     memory of the health pass. Paths that already emailed about a state
     (re-fit failures) mark it themselves so the watchdog doesn't double-mail."""
-    conn.execute(
-        "UPDATE watches SET health_alert_kind=?, health_alert_at=? WHERE id=?",
-        (kind, now_iso() if kind else None, watch_id))
+    sql = "UPDATE watches SET health_alert_kind=?, health_alert_at=? WHERE id=?"
+    args: tuple = (kind, now_iso() if kind else None, watch_id)
+    if expect is not _UNSET:
+        # compare-and-set: the health monitor decides from a snapshot while
+        # the scheduler thread may mark the same watch meanwhile — never
+        # overwrite a marker we did not see (that would re-send its email)
+        sql += " AND health_alert_kind IS ?"
+        args += (expect,)
+    cur = conn.execute(sql, args)
     conn.commit()
+    return cur.rowcount == 1
 
 
 def list_checks(conn: sqlite3.Connection, watch_id: int, limit: int = 50) -> list[dict]:

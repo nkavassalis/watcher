@@ -32,7 +32,9 @@ DEFAULTS: dict = {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         ),
-        "timeout_seconds": 25,
+        "timeout_seconds": 25,                      # per connect/read (requests semantics)
+        "total_timeout_seconds": 60,                # whole download, so a trickle can't hang a tick
+        "max_bytes": 10_000_000,                    # page size cap
         "challenge_wait_seconds": 20,               # rung 1: one delayed retry
         "browser_enabled": True,                    # rungs 2-4 (needs playwright)
         "browser_profile_dir": "data/browser-profiles",
@@ -47,6 +49,8 @@ DEFAULTS: dict = {
         "tick_seconds": 30,
         "default_interval_minutes": 1440,           # once a day unless the watch says otherwise
         "min_interval_minutes": 5,
+        "stall_minutes": 45,                        # a tick running longer = hung -> alert
+        "health_seconds": 60,                       # health monitor cadence
     },
 }
 
