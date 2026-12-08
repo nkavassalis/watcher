@@ -139,7 +139,9 @@ def rescue(page, cfg: dict, intent: str | None = None) -> str:
         if time.monotonic() - start > wall:
             return "gave_up"
         try:
-            action = llm.chat_json(cfg, _rescue_prompt(snap, intent), max_tokens=200)
+            action = llm.chat_json(cfg, _rescue_prompt(snap, intent))
+            # no explicit max_tokens: thinking models spend the budget on
+            # reasoning first; a starved rescue silently gives up
         except llm.LLMError:
             return "gave_up"
         kind = action.get("action")

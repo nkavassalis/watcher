@@ -57,3 +57,14 @@ def test_budget_is_configurable(monkeypatch):
     assert fake.payload["max_tokens"] == 8000
     llm.chat(_cfg(), [], max_tokens=1234)
     assert fake.payload["max_tokens"] == 1234
+
+
+def test_chat_json_defers_to_config_budget(monkeypatch):
+    """The scar: chat_json once carried its own 1200 default that silently
+    overrode llm.max_tokens and starved a thinking model every attempt."""
+    fake = _fake_post(monkeypatch, {"message": {"content": '{"mode":"hash"}'},
+                                    "finish_reason": "stop"})
+    cfg = _cfg()
+    cfg["llm"]["max_tokens"] = 8000
+    llm.chat_json(cfg, [])
+    assert fake.payload["max_tokens"] == 8000

@@ -16,7 +16,7 @@ DEFAULTS: dict = {
         "base_url": "http://127.0.0.1:8000/v1",   # any OpenAI-compatible endpoint
         "model": "",                                # "" = whatever /models reports first
         "api_key": "",
-        "timeout_seconds": 90,
+        "timeout_seconds": 300,                     # thinking models take minutes per call
         "max_html_chars": 24000,                    # page text budget sent to the model
         "max_tokens": 4000,                         # reply budget — thinking models burn it on reasoning first
     },

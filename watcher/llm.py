@@ -68,7 +68,7 @@ def chat(cfg: dict, messages: list[dict], *, temperature: float = 0.0,
         "max_tokens": budget,
     }
     data = _post(base + "/chat/completions", payload, llm.get("api_key", ""),
-                 llm.get("timeout_seconds", 90))
+                 llm.get("timeout_seconds", 300))
     try:
         choice = data["choices"][0]
         msg = choice["message"]
@@ -90,8 +90,11 @@ _JSON_RE = re.compile(r"\{.*\}", re.S)
 
 
 def chat_json(cfg: dict, messages: list[dict], *, temperature: float = 0.0,
-              max_tokens: int = 1200) -> dict:
-    """Chat + extract the first JSON object. Raises LLMError on garbage."""
+              max_tokens: int | None = None) -> dict:
+    """Chat + extract the first JSON object. Raises LLMError on garbage.
+    max_tokens=None defers to llm.max_tokens — do NOT reintroduce an explicit
+    default here (scar 2026-12-08: a hardcoded 1200 silently overrode the
+    config and starved a thinking model into an empty answer)."""
     text = chat(cfg, messages, temperature=temperature, max_tokens=max_tokens)
     m = _JSON_RE.search(text or "")
     if not m:
