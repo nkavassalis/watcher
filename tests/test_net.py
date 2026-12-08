@@ -138,3 +138,61 @@ def test_looks_unreal():
     assert not looks_unreal(200, "<html><body>" + "real product content " * 40
                             + "</body></html>")
     assert not looks_unreal(404, "x")        # non-200 is not this function's job
+
+
+SHELL_HTML = ("<html><head>"
+              + "<script>var trackingData=function(){return 1};</script>" * 50
+              + "</head><body><div id='tracking-app'></div></body></html>")
+
+
+def _browser_on(net_cfg=True):
+    net.configure({"fetch": {"challenge_wait_seconds": 0,
+                             "browser_enabled": net_cfg,
+                             "browser_launch_cooldown_seconds": 0,
+                             "timeout_seconds": 5}})
+
+
+def test_looks_shell():
+    from watcher.net import looks_shell
+    assert looks_shell(SHELL_HTML)
+    assert not looks_shell("<html><body>" + "real product content " * 40
+                           + "</body></html>")
+    assert not looks_shell("<html>tiny</html>")     # looks_unreal's job
+
+
+def test_js_shell_escalates_to_browser_rung(patch_get, monkeypatch):
+    """A 200 that is only a JS shell must NOT stop the ladder (canadapost
+    scar 2026-12-08: hash watch compared the same 120-char skeleton for
+    15 days while the package was delivered)."""
+    import sys
+    import types
+
+    import watcher
+    patch_get["queue"] = [FakeResp(200, SHELL_HTML)]
+    fake_browser = types.SimpleNamespace(
+        fetch_browser=lambda url, cfg, jar, intent=None: net.FetchResult(
+            url=url, status="ok", code=200,
+            text="<html><body>" + "Delivered signed by JACOBS " * 40
+                 + "</body></html>", rung=2))
+    # patch BOTH shapes of the import: test_browser.py may have made
+    # watcher.browser a real package attribute, which `from . import browser`
+    # prefers over sys.modules
+    monkeypatch.setitem(sys.modules, "watcher.browser", fake_browser)
+    monkeypatch.setattr(watcher, "browser", fake_browser, raising=False)
+    _browser_on()
+    res = net.fetch("https://cp.example/track")
+    assert res.status == "ok" and res.rung == 2 and "Delivered" in res.text
+
+
+def test_js_shell_falls_back_to_http_when_browser_missing(patch_get, monkeypatch):
+    """No playwright / browser disabled: the shell beats nothing — returned
+    as-is at its http rung (and honest rung reporting in the checks table)."""
+    import sys
+
+    import watcher
+    patch_get["queue"] = [FakeResp(200, SHELL_HTML)]
+    monkeypatch.setitem(sys.modules, "watcher.browser", None)   # ImportError
+    monkeypatch.setattr(watcher, "browser", None, raising=False)
+    _browser_on()
+    res = net.fetch("https://cp.example/track")
+    assert res.status == "ok" and res.rung == 0

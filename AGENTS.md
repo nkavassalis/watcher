@@ -66,12 +66,12 @@ bind, `/api/health` ok, graination watch onboarded + polled.
 ## How to run the tests
 
 ```bash
-.venv/bin/python -m pytest              # hermetic tier: 121 pass, 1 skip (theme)
+.venv/bin/python -m pytest              # hermetic tier: 124 pass, 1 skip (theme)
 .venv/bin/python -m pytest -m ui        # browser tier: 8 pass; needs port 8177 free
 .venv/bin/ruff check .                  # clean
 ```
 
-Current state (2026-11-15): 121 hermetic + 8 browser tests, all passing on
+Current state (2026-12-08): 124 hermetic + 8 browser tests, all passing on
 Python 3.12.3 / Flask 3.1 / Playwright 1.63 (pinned). The ui tier boots the
 real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 — no third party is contacted by either tier.
@@ -145,6 +145,16 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   auto-refit → `needs_review` + email, no second LLM burn. Appearance-only
   specs (`absent: []`) are never blind — zero hits is their normal waiting
   state; this is a documented detection limit, not an oversight.
+- **A 200 is only success if it has a page** (scar 2026-12-08: a hash watch
+  on Canada Post tracking compared the same 120-char JS skeleton hourly for
+  15 days while the parcel was delivered — the ladder stopped at rung 0
+  because the status code was fine). `net.looks_shell`: raw HTML ≥ 1000
+  chars but < 300 chars of visible text = a client-side-rendered shell →
+  `fetch_http` reports `needs_browser`, the ladder climbs to the browser
+  rungs, and the caller falls back to the shell result (honest rung in the
+  checks table) when the browser is disabled/unavailable/cooldown. Distinct
+  from `looks_unreal` (tiny HTML or outage/bot-wall signatures), which is
+  about not counting garbage against a detector.
 - **Settings Save never launders an env-provided `api_key` onto disk**
   (`config.save` blanks it; a file-origin key round-trips).
 

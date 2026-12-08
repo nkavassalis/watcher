@@ -29,7 +29,10 @@ Day-to-day polling makes zero LLM calls.
   per-host cookie jar → one delayed retry with browser headers → persistent
   headless Chromium → consent-rule clicks → (optionally) a tightly gated LLM
   "rescue" that may only click buttons whose text it saw in a snapshot.
-  403/429 pauses the whole host with doubling backoff.
+  403/429 pauses the whole host with doubling backoff. A plain 200 is only
+  success if it contains a page: JavaScript shells (big HTML, ~no visible
+  text — React storefronts, Canada Post tracking) are treated as failed
+  fetches and climb to the rendering browser rung too.
 - **Notify**: when the condition flips to met, you get an email via the
   Gmail API (stored-OAuth, no SDK), plus a row in the check history. Emails
   are edge-triggered: one per transition into "changed", not one per poll.

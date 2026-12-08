@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS-rendered pages watched a static skeleton.** A 200 whose HTML is big
+  but whose visible text is ~nothing (client-side-rendered shell) stopped the
+  fetch ladder at rung 0, so a hash watch on a Canada Post tracking page
+  reported "no change" hourly for 15 days while the parcel moved and was
+  delivered. Shells now escalate to the browser rungs (rendered DOM), with
+  the shell as fallback when the browser is unavailable. Also hardened the
+  browser-missing fallback in `fetch()` (a broken module no longer escapes
+  the "never raises" promise).
+
 ### Added
 
 - **Self-healing detectors.** If a condition watch finds neither its "met"

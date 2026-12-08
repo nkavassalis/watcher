@@ -19,6 +19,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from .textutil import html_to_text
+
 # challenge vs ban: a challenge is a machine problem (wait + browser headers);
 # 403/429 without a challenge signature is a block -> host backoff.
 BLOCK_STATUSES = (403, 429)
@@ -148,6 +150,19 @@ def looks_unreal(code: int, body: str) -> bool:
     return any(s in head for s in OUTAGE_SIGNATURES)
 
 
+def looks_shell(html: str) -> bool:
+    """A 200 whose HTML is substantial but whose VISIBLE text is ~nothing: a
+    JavaScript-rendered shell whose real content arrives via XHR after load.
+    For our purposes that is a failed fetch — accepting it as success made a
+    hash watch compare the same 120-char skeleton hourly for 15 days while a
+    Canada Post package moved and got delivered (scar 2026-12-08). The ladder
+    escalates these to the browser rungs instead of stopping at the 200."""
+    text = html or ""
+    if len(text) < 1000:
+        return False        # tiny HTML is looks_unreal's job, not this one
+    return len("".join(html_to_text(text).split())) < 300
+
+
 FULL_BROWSER_HEADERS = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
               "image/webp,*/*;q=0.8",
@@ -197,8 +212,15 @@ def fetch_http(url: str) -> tuple[FetchResult, bool]:
         return FetchResult(url=url, status="error", code=resp.status_code,
                            error=f"HTTP {resp.status_code}", rung=rung), False
 
-    return FetchResult(url=url, status="ok", code=resp.status_code, text=resp.text,
-                       rung=rung, headers=dict(resp.headers or {})), False
+    ok_result = FetchResult(url=url, status="ok", code=resp.status_code,
+                            text=resp.text, rung=rung,
+                            headers=dict(resp.headers or {}))
+    if looks_shell(resp.text):
+        # a 200 that is only a JS shell is a failure for watching purposes:
+        # climb on (the browser rung renders the XHR-filled DOM); callers get
+        # this result as the fallback when the browser is unavailable
+        return ok_result, True
+    return ok_result, False
 
 
 # ---- the ladder --------------------------------------------------------------------
@@ -216,6 +238,8 @@ def fetch(url: str) -> FetchResult:
         from . import browser  # playwright is an optional runtime dep
     except ImportError:
         return result
+    if getattr(browser, "fetch_browser", None) is None:
+        return result                      # module present but not usable
 
     host = host_of(url)
     cooldown = fcfg.get("browser_launch_cooldown_seconds", 600)
