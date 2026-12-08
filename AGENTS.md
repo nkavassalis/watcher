@@ -284,8 +284,16 @@ reasoning trace (`agent-egress-defense` doctrine).
   see Unverified. Treat "browser rung works" as test-proven only.
 - Cookie jar + browser cooldown are in-memory: a restart re-learns cookies.
   Persisting the jar to the DB is the obvious next step if challenges bite.
-- No retry-path audit yet for `needs_review` (a human must click re-fit);
-  acceptable for single-user, but there's no "retry onboarding nightly".
+- **Onboarding retries transient failures** (review 2026-12-08: one timeout
+  or challenge while adding a watch used to land it in `needs_review` for
+  good): fetch failures, outage/bot-wall pages on re-fit, JS skeletons, and
+  an unreachable LLM keep the status (`pending`/`refitting`, old spec kept)
+  and retry on `onboard.RETRY_BACKOFF_MINUTES` (15/30/60/120/240 — ~7.75 h)
+  via `next_check_at` + `watches.onboard_attempts`; only then `needs_review`.
+  Deterministic failures (cross-check, invalid spec, `LLMBudgetError`) go
+  straight to `needs_review` — retrying them only burns tokens. Re-fit
+  health alarms key off an *overdue* attempt, not the age of the re-fit.
+  Once in `needs_review`, a human still clicks re-fit (no nightly retry).
 - `checks` history prunes to 500/watch; no UI pagination (fine at this scale).
 - Gmail send is fire-and-forget: no retry queue if the network is down at
   trigger moment (the detail records `EMAIL FAILED`; the check itself is kept).

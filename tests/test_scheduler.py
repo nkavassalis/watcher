@@ -272,10 +272,16 @@ def _no_llm(monkeypatch):
     monkeypatch.setattr(llm, "chat", never)
 
 
-def _refitting_watch(conn, spec=SPEC, notify_email=1, auto_refit_at=None):
+def _refitting_watch(conn, spec=SPEC, notify_email=1, auto_refit_at=None,
+                     exhausted=False):
+    """exhausted=True: the transient-retry schedule is used up, so the next
+    transient failure is final (needs_review + FAILED email)."""
+    from watcher import onboard
     w = _ready_watch(conn, spec=spec, notify_email=notify_email)
-    conn.execute("UPDATE watches SET status='refitting', auto_refit_at=? WHERE id=?",
-                 (auto_refit_at or dbmod.now_iso(), w["id"]))
+    conn.execute("UPDATE watches SET status='refitting', auto_refit_at=?,"
+                 " onboard_attempts=? WHERE id=?",
+                 (auto_refit_at or dbmod.now_iso(),
+                  len(onboard.RETRY_BACKOFF_MINUTES) if exhausted else 0, w["id"]))
     conn.commit()
     return dbmod.get_watch(conn, w["id"])
 
@@ -354,7 +360,7 @@ def test_refit_success_fits_new_spec_and_emails(conn, cfg, monkeypatch):
 
 def test_refit_failure_keeps_old_spec_and_emails(conn, cfg, monkeypatch):
     from watcher import onboard
-    w = _refitting_watch(conn)
+    w = _refitting_watch(conn, exhausted=True)
     monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
         url=url, status="error", error="connection refused"))
     sent = _sent(monkeypatch)
@@ -369,7 +375,7 @@ def test_refit_refuses_unreal_page_and_alerts(conn, cfg, monkeypatch):
     """A re-fit that meets an outage or a NEW bot wall must not fit a spec to
     the interstitial — it alerts instead."""
     from watcher import onboard
-    w = _refitting_watch(conn)
+    w = _refitting_watch(conn, exhausted=True)
     _fetch_ok(monkeypatch, OUTAGE_HTML)
     _no_llm(monkeypatch)                                # LLM never sees garbage
     sent = _sent(monkeypatch)
@@ -508,7 +514,7 @@ def test_refit_failure_does_not_double_email(conn, cfg, monkeypatch):
     """The re-fit FAILED email IS the alert for that episode; the watchdog
     must not send a second 'needs your review' for the same state."""
     from watcher import onboard
-    w = _refitting_watch(conn)
+    w = _refitting_watch(conn, exhausted=True)
     monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
         url=url, status="error", error="connection refused"))
     sent = _sent(monkeypatch)
@@ -566,6 +572,10 @@ def test_onboarding_refuses_shell(conn, cfg, monkeypatch):
     w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
     _fetch_shell(monkeypatch)
     up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "pending" and up["spec_json"] is None   # browser cooldown?
+    conn.execute("UPDATE watches SET onboard_attempts=99 WHERE id=?", (w["id"],))
+    conn.commit()
+    up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert up["status"] == "needs_review" and "JavaScript" in up["onboard_error"]
 
 
@@ -573,8 +583,41 @@ def test_refit_refuses_shell_and_keeps_spec(conn, cfg, monkeypatch):
     from watcher import onboard
     _no_llm(monkeypatch)
     sent = _sent(monkeypatch)
-    w = _refitting_watch(conn)
+    w = _refitting_watch(conn, exhausted=True)
     _fetch_shell(monkeypatch)
     up = onboard.onboard(cfg, conn, w)
     assert up["status"] == "needs_review" and up["spec_json"] == w["spec_json"]
     assert len(sent) == 1 and "FAILED" in sent[0][0]
+
+
+
+def test_refit_transient_failure_keeps_refitting_quietly(conn, cfg, monkeypatch):
+    """One failed re-fetch during an auto re-fit retries later: old spec kept,
+    still refitting, no FAILED email and no health alarm yet."""
+    from watcher import onboard
+    w = _refitting_watch(conn)
+    monkeypatch.setattr(net, "fetch", lambda url: FetchResult(
+        url=url, status="error", error="connection refused"))
+    sent = _sent(monkeypatch)
+    up = onboard.onboard(cfg, conn, w)
+    assert up["status"] == "refitting" and up["spec_json"] == w["spec_json"]
+    assert up["onboard_attempts"] == 1 and sent == []
+    _set_watch(conn, w["id"], updated_at=dbmod.iso_minus(5))   # hours into backoff
+    health_pass(cfg, conn)
+    assert sent == []                                    # retrying is not "stuck"
+    _set_watch(conn, w["id"], next_check_at=dbmod.iso_minus(3))
+    health_pass(cfg, conn)                               # an OVERDUE attempt is
+    assert len(sent) == 1 and "has not been checked" in sent[0][0]
+
+
+def test_manual_check_refit_is_due_immediately(conn, cfg, monkeypatch):
+    """A blind check-now hours before the next scheduled poll must not leave
+    the queued re-fit waiting for the old next_check_at."""
+    _no_llm(monkeypatch)
+    w = _ready_watch(conn)
+    dbmod.schedule_next(conn, w["id"], 600)
+    _fetch_ok(monkeypatch, BLIND_HTML)
+    dbmod.record_check(conn, w["id"], "suspect")
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "refitting"
+    assert [x["id"] for x in dbmod.pending_onboarding(conn)] == [w["id"]]

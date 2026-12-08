@@ -168,23 +168,63 @@ def test_onboard_legacy_name_equals_url_gets_replaced(conn, monkeypatch):
     assert up["name"] == "Double X — back in stock"
 
 
-def test_onboard_fetch_failure_needs_review(conn, monkeypatch):
+def _exhaust_retries(conn, wid):
+    conn.execute("UPDATE watches SET onboard_attempts=? WHERE id=?",
+                 (len(onboard.RETRY_BACKOFF_MINUTES), wid))
+    conn.commit()
+    return dbmod.get_watch(conn, wid)
+
+
+def test_onboard_transient_fetch_failure_retries_with_backoff(conn, monkeypatch):
+    """A challenge/timeout while adding a watch is not fatal: waiting IS the
+    retry. The watch stays pending, the next attempt is scheduled out."""
     w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
     _fake_fetch(monkeypatch, FetchResult(url="u", status="challenged", code=403, rung=1))
     up = onboard.onboard({"llm": {}}, conn, dbmod.get_watch(conn, w["id"]))
-    assert up["status"] == "needs_review"
-    assert "could not fetch" in up["onboard_error"]
+    assert up["status"] == "pending" and up["onboard_attempts"] == 1
+    assert up["next_check_at"] > dbmod.iso_plus(14)
+    assert dbmod.pending_onboarding(conn) == []          # backoff honoured
+    row = dbmod.list_checks(conn, w["id"])[0]
+    assert row["status"] == "challenged" and "retrying in 15 min" in row["detail"]
+    # second failure doubles the wait
+    up = onboard.onboard({"llm": {}}, conn, up)
+    assert up["onboard_attempts"] == 2 and up["next_check_at"] > dbmod.iso_plus(29)
+
+
+def test_onboard_fetch_failure_needs_review_after_retries(conn, monkeypatch):
+    w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
+    _fake_fetch(monkeypatch, FetchResult(url="u", status="challenged", code=403, rung=1))
+    up = onboard.onboard({"llm": {}}, conn, _exhaust_retries(conn, w["id"]))
+    assert up["status"] == "needs_review" and up["onboard_attempts"] == 0
+    assert "could not fetch" in up["onboard_error"] and "gave up" in up["onboard_error"]
     assert dbmod.list_checks(conn, w["id"])[0]["status"] == "challenged"
 
 
-def test_onboard_llm_failure_needs_review(conn, monkeypatch):
+def test_onboard_llm_outage_retries_then_needs_review(conn, monkeypatch):
     w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
     _fake_fetch(monkeypatch, FetchResult(url="u", status="ok", code=200,
                                          text=STOCK_HTML, rung=0))
-    _script_llm(monkeypatch, [llm.LLMError("unreachable")])
-    up = onboard.onboard({"llm": {"max_html_chars": 4000}}, conn,
-                         dbmod.get_watch(conn, w["id"]))
+    calls = _script_llm(monkeypatch, [llm.LLMError("unreachable")])
+    cfg = {"llm": {"max_html_chars": 4000}}
+    up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "pending" and up["onboard_attempts"] == 1
+    up = onboard.onboard(cfg, conn, _exhaust_retries(conn, w["id"]))
     assert up["status"] == "needs_review" and "unreachable" in up["onboard_error"]
+    assert calls["n"] == 4                               # 2 per attempt, bounded
+
+
+def test_onboard_deterministic_failures_do_not_retry(conn, monkeypatch):
+    """A cross-check failure or a starved thinking model gives the same answer
+    next time: straight to needs_review, no LLM burn on a retry loop."""
+    cfg = {"llm": {"max_html_chars": 4000}}
+    for replies in ([dict(GOOD_SPEC, current_met=True)] * 2,
+                    [llm.LLMBudgetError("exhausted the budget")]):
+        w = dbmod.create_watch(conn, "https://x.example/p", "i", 1440, 1)
+        _fake_fetch(monkeypatch, FetchResult(url="u", status="ok", code=200,
+                                             text=STOCK_HTML, rung=0))
+        _script_llm(monkeypatch, replies)
+        up = onboard.onboard(cfg, conn, dbmod.get_watch(conn, w["id"]))
+        assert up["status"] == "needs_review", replies
 
 
 def test_onboard_success_resets_hash_baseline(conn, monkeypatch):

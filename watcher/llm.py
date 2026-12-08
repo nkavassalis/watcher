@@ -18,6 +18,11 @@ class LLMError(Exception):
     pass
 
 
+class LLMBudgetError(LLMError):
+    """The model spent the whole reply budget thinking. Deterministic for a
+    given prompt + budget: retrying later cannot help, raising it can."""
+
+
 def _post(url: str, payload: dict, api_key: str, timeout: float, method: str = "POST") -> dict:
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -82,7 +87,7 @@ def chat(cfg: dict, messages: list[dict], *, temperature: float = 0.0,
     text = (msg.get("content") or msg.get("reasoning_content")
             or msg.get("reasoning") or "")
     if not text.strip() and choice.get("finish_reason") == "length":
-        raise LLMError(
+        raise LLMBudgetError(
             f"model exhausted the {budget}-token budget while thinking without "
             "answering — raise llm.max_tokens (thinking models need headroom)")
     return text

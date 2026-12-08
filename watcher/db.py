@@ -106,6 +106,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE watches ADD COLUMN health_alert_kind TEXT")
     if "health_alert_at" not in cols:
         conn.execute("ALTER TABLE watches ADD COLUMN health_alert_at TEXT")
+    if "onboard_attempts" not in cols:
+        conn.execute(
+            "ALTER TABLE watches ADD COLUMN onboard_attempts INTEGER NOT NULL DEFAULT 0")
     if "last_shell" not in cols:
         conn.execute(
             "ALTER TABLE watches ADD COLUMN last_shell INTEGER NOT NULL DEFAULT 0")
@@ -171,6 +174,7 @@ def set_spec(conn: sqlite3.Connection, watch_id: int, spec_json: str | None,
     (or under a different spec) — that read as an instant false "changed"."""
     conn.execute(
         "UPDATE watches SET spec_json=?, status=?, onboard_error=?, updated_at=?,"
+        " onboard_attempts=0,"
         " baseline_hash=CASE WHEN ? THEN NULL ELSE baseline_hash END"
         " WHERE id=?",
         (spec_json, status, error, now_iso(), int(clear_baseline), watch_id))
@@ -192,13 +196,27 @@ def due_watches(conn: sqlite3.Connection, now: str) -> list[dict]:
     return out
 
 
-def pending_onboarding(conn: sqlite3.Connection) -> list[dict]:
+def pending_onboarding(conn: sqlite3.Connection, now: str | None = None) -> list[dict]:
     # 'refitting' = auto re-fit queued by the staleness two-strike; the old
-    # spec stays in place until the new one validates
+    # spec stays in place until the new one validates. next_check_at gates
+    # the transient-failure retry backoff (note_onboard_retry).
     rows = conn.execute(
         "SELECT * FROM watches WHERE status IN ('pending','refitting')"
-        " ORDER BY created_at, id").fetchall()
+        " AND (next_check_at IS NULL OR next_check_at <= ?)"
+        " ORDER BY created_at, id", (now or now_iso(),)).fetchall()
     return [dict(r) for r in rows]
+
+
+def note_onboard_retry(conn: sqlite3.Connection, watch_id: int, minutes: float) -> int:
+    """A transient onboarding failure: keep the status (pending/refitting —
+    the old spec survives a re-fit), count the attempt, retry after a
+    backoff. Returns the new attempt count."""
+    conn.execute(
+        "UPDATE watches SET onboard_attempts=onboard_attempts+1, next_check_at=?,"
+        " updated_at=? WHERE id=?", (iso_plus(minutes), now_iso(), watch_id))
+    conn.commit()
+    return conn.execute("SELECT onboard_attempts FROM watches WHERE id=?",
+                        (watch_id,)).fetchone()["onboard_attempts"]
 
 
 def last_check_status(conn: sqlite3.Connection, watch_id: int) -> str | None:
@@ -228,8 +246,9 @@ def mark_refitting(conn: sqlite3.Connection, watch_id: int) -> None:
     """Queue an auto re-fit: keeps spec_json (a blind detector beats no
     detector if the re-fit fails) and stamps the cooldown clock."""
     conn.execute(
-        "UPDATE watches SET status='refitting', auto_refit_at=?, updated_at=?"
-        " WHERE id=?", (now_iso(), now_iso(), watch_id))
+        "UPDATE watches SET status='refitting', auto_refit_at=?, updated_at=?,"
+        " next_check_at=?, onboard_attempts=0"
+        " WHERE id=?", (now_iso(), now_iso(), now_iso(), watch_id))
     conn.commit()
 
 

@@ -67,11 +67,14 @@ def _health_ailment(conn, w: dict, now: str) -> tuple[str, str] | None:
                 w.get("onboard_error")
                 or "onboarding or re-fit did not produce a usable detector")
     if w["status"] == "refitting":
-        if w["updated_at"] and w["updated_at"] < db.iso_minus(NOT_CHECKED_GRACE_HOURS):
+        # retries legitimately keep a re-fit open for hours (onboard backoff);
+        # the alarm is an attempt that is OVERDUE, i.e. nobody is running it
+        due = w["next_check_at"]
+        if due and due < db.iso_minus(NOT_CHECKED_GRACE_HOURS):
             return ("not_checked",
-                    "an auto re-fit has been queued for over "
-                    f"{NOT_CHECKED_GRACE_HOURS}h without completing — check the "
-                    "server log (is the LLM endpoint up?)")
+                    f"an auto re-fit attempt has been overdue for over "
+                    f"{NOT_CHECKED_GRACE_HOURS}h — is the scheduler running? "
+                    "check the server log")
         return None
     if w["status"] != "ready":
         return None                       # pending: user just added it; paused: their call
