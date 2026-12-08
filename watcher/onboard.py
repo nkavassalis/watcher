@@ -51,7 +51,8 @@ def _prompt(url: str, intent: str, digest: str, feedback: str | None) -> list[di
         ' "name":"short human label for this watch, <= 60 chars, e.g. \'Reflx Lab Double X — back in stock\'",\n'
         ' "current_met": true|false, // your judgement: is the condition met on THIS page right now?\n'
         ' "notes":"one short sentence for the user"}\n'
-        "Rules: use mode 'hash' only if the user wants any change on the page. "
+        "Rules: use mode 'hash' only if the user wants any change on the page "
+        "(then present/absent are ignored and current_met is false). "
         "Needles must be short literal strings that appear (or would appear) on "
         "the page — prefer stable machine signals from json-ld (e.g. "
         "schema.org/InStock, schema.org/OutOfStock) over marketing prose. "
@@ -111,20 +112,23 @@ def build_spec_ex(cfg: dict, url: str, intent: str, html: str):
             feedback = f"invalid spec: {err}"
             continue
         spec = evaluate.normalize_spec(raw)
+        if spec["mode"] == "hash":
+            # nothing to cross-check: a hash watch has no baseline yet, so it
+            # can never be "met" locally; demanding a matching prediction only
+            # failed models that (reasonably) answered true
+            return spec, suggested, None, False
         ev = evaluate.evaluate(spec, html, None)
         verdict = ev["status"] == "changed"
         if not isinstance(current_met, bool):
             feedback = "missing or non-boolean current_met"
             continue
-        code_only = (evaluate.code_only_hits(spec, html)
-                     if spec["mode"] == "condition" else [])
+        code_only = evaluate.code_only_hits(spec, html)
         if code_only:
             feedback = (f"needle(s) {code_only} appear only inside the page's "
                         "JavaScript/CSS (e.g. theme translation strings that are "
                         "there whatever the state) — use visible text or json-ld")
             continue
-        if (verdict == current_met and not verdict and spec["mode"] == "condition"
-                and spec["absent"] and not ev["matched"]["absent_hits"]):
+        if (verdict == current_met and not verdict and spec["absent"] and not ev["matched"]["absent_hits"]):
             # agreement on "not met" proves nothing if none of the not-yet
             # signals is on the page: the detector would be blind on day one
             feedback = ("you say the condition is NOT met, but none of your absent "

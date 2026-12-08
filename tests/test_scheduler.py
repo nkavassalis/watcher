@@ -27,6 +27,14 @@ def cfg():
     return c
 
 
+def _page(text):
+    """A realistic-size page: hash watches (rightly) refuse to diff a <300-char
+    stub, which is what an outage interstitial looks like."""
+    return ("<html><body><h1>" + text + "</h1>"
+            + "<p>Ordinary page furniture that does not change.</p>" * 8
+            + "</body></html>")
+
+
 def _ready_watch(conn, spec=SPEC, url="https://x.example/p", iv=1440, notify_email=1):
     w = dbmod.create_watch(conn, url, "back in stock", iv, notify_email)
     dbmod.set_spec(conn, w["id"], json.dumps(spec), "ready")
@@ -101,11 +109,11 @@ def test_edge_trigger_rearms_after_condition_clears(conn, cfg, monkeypatch):
 def test_hash_mode_emails_every_change(conn, cfg, monkeypatch):
     w = _ready_watch(conn, spec=HASH_SPEC)
     sent = _sent(monkeypatch)
-    _fetch_ok(monkeypatch, "<p>version 1</p>")
+    _fetch_ok(monkeypatch, _page("version 1"))
     check_once(cfg, conn, w)                                # baseline, no email
-    _fetch_ok(monkeypatch, "<p>version 2</p>")
+    _fetch_ok(monkeypatch, _page("version 2"))
     check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
-    _fetch_ok(monkeypatch, "<p>version 3</p>")
+    _fetch_ok(monkeypatch, _page("version 3"))
     up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
     assert len(sent) == 2 and up["last_status"] == "changed"
 
@@ -720,3 +728,29 @@ def test_host_blocked_mid_tick_skips_sibling_watch(conn, cfg, monkeypatch):
         url=url, status="blocked", code=429, rung=0))
     Scheduler(lambda: cfg, dbmod.path_of(conn)).tick_once()
     assert len(fetched) == 1                    # the sibling waited out the block
+
+
+
+# ---- hash mode only ever diffs real pages --------------------------------------
+
+@pytest.mark.parametrize("bad", [
+    FetchResult(url="u", status="ok", code=200, rung=0,
+                text="<html><body>503 Service Unavailable</body></html>"),
+    FetchResult(url="u", status="ok", code=200, rung=0, shell=True,
+                text="<html><head>" + "<script>var a=1;</script>" * 80
+                     + "</head><body><div id=app></div></body></html>"),
+])
+def test_hash_watch_ignores_outage_and_shell_pages(conn, cfg, monkeypatch, bad):
+    """outage/skeleton in between two identical real pages = zero emails
+    (it used to be two: 'changed' to the outage, 'changed' back)."""
+    w = _ready_watch(conn, spec=HASH_SPEC)
+    sent = _sent(monkeypatch)
+    _fetch_ok(monkeypatch, _page("version 1"))
+    base = check_once(cfg, conn, w)["baseline_hash"]
+    monkeypatch.setattr(net, "fetch", lambda url: bad)
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["last_status"] == "unreal" and up["baseline_hash"] == base
+    assert up["last_shell"] == int(bad.shell)
+    _fetch_ok(monkeypatch, _page("version 1"))
+    up = check_once(cfg, conn, dbmod.get_watch(conn, w["id"]))
+    assert up["last_status"] == "ok" and sent == []

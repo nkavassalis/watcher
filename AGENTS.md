@@ -311,6 +311,14 @@ reasoning trace (`agent-egress-defense` doctrine).
 - Gmail send is fire-and-forget: no retry queue if the network is down at
   trigger moment (the detail records `EMAIL FAILED`; the check itself is kept).
 - Interval select is fixed options; arbitrary cron-like schedules not built.
+- **Hash mode only diffs real pages**: an outage/bot-wall 200 (`looks_unreal`)
+  or a JS skeleton records `unreal`, emails nothing and leaves the baseline
+  alone (it used to email "changed" into the outage and again out of it).
+  Cost: a genuinely tiny page (< 300 non-whitespace chars of HTML) can't be
+  hash-watched — `blind_streak` says so after 5 polls. Hash specs skip the
+  `current_met` comparison (never "met" without a baseline). Hash mode still
+  fires on any visible-text churn (timestamps, rotating "recommended"
+  blocks) — inherent; the prompt reserves it for "any change" intents.
 
 ## Testing limitations / unverified
 

@@ -194,6 +194,23 @@ def _check_once_locked(cfg: dict, conn, watch: dict) -> dict:
         return db.set_spec(conn, watch["id"], None, "needs_review",
                            "stored spec is invalid")
 
+    shell = int(result.shell)
+    if spec["mode"] == "hash" and (result.shell or net.looks_unreal(result.code,
+                                                                    result.text)):
+        # a hash watch diffs whatever it is given: an outage interstitial, a
+        # soft bot wall or a JS skeleton (browser in cooldown) would read as
+        # "page changed" — and again when the real page comes back. Not a
+        # page: no verdict, baseline untouched. blind_streak/shell_only speak
+        # up if it never stops.
+        why = ("page is a JavaScript skeleton and the rendering browser is "
+               "unavailable" if result.shell else
+               "page looks like an outage/bot-wall (HTTP 200 interstitial)")
+        db.record_check(conn, watch["id"], "unreal", rung=result.rung,
+                        detail=why + "; not compared against the baseline",
+                        shell=shell)
+        db.schedule_next(conn, watch["id"], watch["interval_minutes"])
+        return db.get_watch(conn, watch["id"])
+
     ev = evaluate.evaluate(spec, result.text, watch.get("baseline_hash"))
     detail = ev["detail"]
 
@@ -204,7 +221,6 @@ def _check_once_locked(cfg: dict, conn, watch: dict) -> dict:
     # auto re-fit. Pages that look like an outage or a soft bot wall (200
     # interstitial) are recorded as 'unreal' and never count — an outage must
     # not burn the detector or fire an LLM call.
-    shell = int(result.shell)
     if ev["status"] == "ok" and ev.get("blind"):
         # a JS skeleton (browser rung unavailable) is not the page either:
         # fitting a new detector to it would be fitting to nothing

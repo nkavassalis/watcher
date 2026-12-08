@@ -284,3 +284,18 @@ def test_cross_check_accepts_met_spec_without_absent_hits(monkeypatch):
     spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
                                        "https://x.example/p", "back in stock", restock)
     assert err is None and spec is not None
+
+
+
+def test_hash_spec_skips_current_met_cross_check(monkeypatch):
+    """A hash spec has no baseline at fit time, so it is never 'met' locally;
+    a model answering current_met=true (or omitting it) must not fail."""
+    for pred in (True, False, None):
+        reply = {"mode": "hash", "notes": "any change", "name": "Page"}
+        if pred is not None:
+            reply["current_met"] = pred
+        calls = _script_llm(monkeypatch, [reply])
+        spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
+                                           "https://x.example/p", "any change",
+                                           STOCK_HTML)
+        assert err is None and spec["mode"] == "hash" and calls["n"] == 1, pred
