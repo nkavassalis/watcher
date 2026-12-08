@@ -5,6 +5,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Whole-project logic review fix stack (PRs 1–9, 2026-12-08).** The
+  condition edge trigger now keys off the last check that actually
+  *evaluated* the page (a timeout between two "in stock" verdicts no longer
+  re-sends the alert); re-fits and url edits start a fresh hash baseline and
+  the edit sheet only re-fits on a real url/intent change (renaming kept
+  throwing the detector away); the rung-4 LLM rescue is onboarding-only via a
+  thread-local opt-in (it was firing on every challenged poll, violating the
+  zero-LLM poll invariant) and its wall cap now bounds each LLM call; JS
+  skeletons are never judged, refitted, or fitted to; onboarding retries
+  transient failures (fetch blips, challenges, skeletons, LLM outage) over
+  ~7.75 h of backoff instead of landing in `needs_review` on the first
+  hiccup, while deterministic failures still go straight to a human; two
+  blind strikes must be ≥ min(interval, 1 h) apart and `check_once` is
+  serialized per watch (a double-click on check-now could fire an LLM re-fit
+  or double-email); the cross-check now rejects specs that are blind on day
+  one and needles that only live in theme JavaScript/CSS; condition specs
+  require ≥1 present needle; hash watches never diff an outage interstitial
+  or a skeleton (that emailed "changed" in and back out); the watchdog runs
+  on its own `HealthMonitor` thread with a scheduler-heartbeat stall alarm
+  (a hung tick used to silence the alarms meant to report it), health-marker
+  writes are compare-and-set; fetches have a total download deadline and a
+  size cap (requests' timeout is per read).
+
+- **Thinking-model token starvation.** `chat_json` carried its own
+  `max_tokens=1200` that silently overrode `llm.max_tokens`, and the rescue
+  passed 200 — a thinking model spent the whole budget on reasoning and
+  returned no answer on every attempt (deterministic, not a flake). Both now
+  defer to `llm.max_tokens`; `llm.timeout_seconds` default raised 90 → 300
+  (thinking models need minutes); budget exhaustion raises a named error
+  that says to raise the knob.
+
 ### Added
 
 - **Watch health watchdog.** Every state in which a watch cannot possibly
