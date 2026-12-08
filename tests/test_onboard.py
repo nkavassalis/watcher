@@ -252,3 +252,35 @@ def test_onboard_fetch_may_use_rescue(conn, monkeypatch):
     onboard.onboard({"llm": {"max_html_chars": 4000}}, conn,
                     dbmod.get_watch(conn, w["id"]))
     assert flags == [True] and not net.rescue_allowed()
+
+
+
+def test_cross_check_rejects_spec_blind_on_day_one(monkeypatch):
+    """Model says NOT met and we agree — but only because nothing matches.
+    That detector is blind from the start; it gets a correction round."""
+    blind = dict(GOOD_SPEC, absent=["Temporarily unavailable"])
+    calls = _script_llm(monkeypatch, [blind, GOOD_SPEC])
+    spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
+                                       "https://x.example/p", "back in stock", STOCK_HTML)
+    assert err is None and calls["n"] == 2
+    assert "none of your absent needles" in calls["prompts"][1]
+    assert spec["absent"] == ["Out of stock"]
+
+
+def test_cross_check_rejects_code_only_needles(monkeypatch):
+    html = STOCK_HTML.replace("<body>", "<body><script>var t={sold:'Sold out'}</script>")
+    theme = dict(GOOD_SPEC, absent=["Sold out"])
+    calls = _script_llm(monkeypatch, [theme, theme])
+    spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
+                                       "https://x.example/p", "back in stock", html)
+    assert spec is None and "JavaScript" in err and calls["n"] == 2
+
+
+def test_cross_check_accepts_met_spec_without_absent_hits(monkeypatch):
+    """When the condition IS met the absent needles are rightly missing."""
+    restock = STOCK_HTML.replace("OutOfStock", "InStock").replace(
+        "Out of stock", "In stock")
+    _script_llm(monkeypatch, [dict(GOOD_SPEC, current_met=True)])
+    spec, _n, err = onboard.build_spec({"llm": {"max_html_chars": 4000}},
+                                       "https://x.example/p", "back in stock", restock)
+    assert err is None and spec is not None

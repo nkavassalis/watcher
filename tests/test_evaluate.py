@@ -78,11 +78,31 @@ def test_condition_min_present():
     assert evaluate.evaluate(spec, STOCK_HTML, None)["status"] == "ok"
 
 
-def test_condition_absent_only_spec():
-    spec = evaluate.normalize_spec({"mode": "condition", "present": [],
-                                    "absent": ["Out of stock"], "min_present": 1})
-    assert evaluate.evaluate(spec, STOCK_HTML, None)["status"] == "ok"
-    assert evaluate.evaluate(spec, RESTOCK_HTML, None)["status"] == "changed"
+def test_absent_only_spec_is_rejected():
+    """Disappearance-only specs fire on any page lacking the text (outage,
+    redesign, JS skeleton) — validation refuses them with a clear reason,
+    instead of the old misleading 'min_present exceeds' message."""
+    err = evaluate.validate_spec({"mode": "condition", "present": [],
+                                  "absent": ["Out of stock"]})
+    assert err and "present needle" in err
+    # and evaluate itself can no longer trigger on zero present needles
+    spec = {"mode": "condition", "present": [], "absent": ["Out of stock"],
+            "min_present": 1}
+    assert evaluate.evaluate(spec, RESTOCK_HTML, None)["status"] == "ok"
+
+
+THEME_HTML = ("<html><head><script>window.theme={strings:{soldOut:'Sold out',"
+              "addToCart:'Add to cart'}};</script>"
+              "<style>.sold-out:after{content:'Sold out'}</style>"
+              '<script type="application/ld+json">{"availability":'
+              '"http://schema.org/OutOfStock"}</script></head>'
+              "<body><h1>Double X</h1><p>Currently unavailable</p></body></html>")
+
+
+def test_code_only_hits_flags_theme_strings_not_jsonld_or_text():
+    spec = {"mode": "condition", "present": ["Add to cart"],
+            "absent": ["Sold out", "schema.org/OutOfStock", "unavailable"]}
+    assert evaluate.code_only_hits(spec, THEME_HTML) == ["Add to cart", "Sold out"]
 
 
 # ---- hash mode -------------------------------------------------------------

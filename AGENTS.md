@@ -87,7 +87,14 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
   `current_met` for the page as it is NOW; we evaluate the spec ourselves and
   a disagreement gets one feedback round, then `needs_review`. Without it a
   confidently wrong spec silently watches nothing. This caught real design
-  risk in testing; do not remove it to "reduce latency".
+  risk in testing; do not remove it to "reduce latency". Agreement alone is
+  not enough (review 2026-12-08 — agreeing on "not met" proved nothing when
+  no needle matched): a spec predicted NOT met must have ≥1 absent needle on
+  the page now (else it is blind on day one), and no hit needle may occur
+  only inside non-JSON-LD `<script>`/`<style>` (`evaluate.code_only_hits` —
+  theme translation tables carry "Sold out" on every page). Both are
+  feedback rounds, not new LLM calls. Condition specs need ≥1 `present`
+  needle: a disappearance-only spec fires on any outage/redesign page.
 - **Specs are literal strings only** — `present`/`absent` needles + `mode:
   hash`. No regex, no CSS selectors, no model-supplied code. The haystack is
   raw HTML + normalized visible text, so JSON-LD signals

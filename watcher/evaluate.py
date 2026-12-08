@@ -17,6 +17,7 @@ model never supplies code, regexes, or selectors.
 from __future__ import annotations
 
 import hashlib
+import re
 
 from .textutil import html_to_text, normalize
 
@@ -49,8 +50,11 @@ def validate_spec(spec) -> str | None:
             return f"{key} has too many needles (max {MAX_NEEDLES})"
         if any(not x.strip() or len(x) > MAX_NEEDLE_LEN for x in v):
             return f"{key} needles must be non-empty and <= {MAX_NEEDLE_LEN} chars"
-    if not spec.get("present") and not spec.get("absent"):
-        return "condition spec needs at least one needle in present or absent"
+    if not spec.get("present"):
+        # a disappearance-only spec fires on ANY page that lacks the absent
+        # text — an outage page, a redesign, a skeleton — so it is not allowed
+        return ("condition spec needs at least one present needle (text that "
+                "appears when the condition is met)")
     mp = spec.get("min_present", 1)
     if not isinstance(mp, int) or isinstance(mp, bool) or mp < 1:
         return "min_present must be an integer >= 1"
@@ -67,6 +71,24 @@ def normalize_spec(spec: dict) -> dict:
         "min_present": max(1, int(spec.get("min_present", 1))),
         "notes": str(spec.get("notes", ""))[:500],
     }
+
+
+# <script> blocks other than JSON-LD, and <style> blocks: code, not content.
+_CODE_BLOCK_RE = re.compile(
+    r"<script(?![^>]*application/ld\+json)[^>]*>.*?</script>|<style[^>]*>.*?</style>",
+    re.S | re.I)
+
+
+def code_only_hits(spec: dict, html: str) -> list[str]:
+    """Needles that match the page ONLY inside JavaScript/CSS (JSON-LD
+    excluded). Shop themes ship strings like "Sold out" / "Add to cart" in
+    their JS translation tables on every product page whatever the stock
+    state, so such a needle is always present and the detector can never
+    flip. Used at fit time only; the poll-path haystack is unchanged."""
+    full = haystack(html)
+    stripped = haystack(_CODE_BLOCK_RE.sub(" ", html or ""))
+    needles = list(spec.get("present", [])) + list(spec.get("absent", []))
+    return [n for n in needles if n.lower() in full and n.lower() not in stripped]
 
 
 def evaluate(spec: dict, html: str, baseline_hash: str | None) -> dict:
@@ -88,8 +110,7 @@ def evaluate(spec: dict, html: str, baseline_hash: str | None) -> dict:
     present_hits = [n for n in spec.get("present", []) if n.lower() in hay]
     absent_hits = [n for n in spec.get("absent", []) if n.lower() in hay]
     min_present = max(1, int(spec.get("min_present", 1)))
-    triggered = (not absent_hits) and (
-        len(present_hits) >= min_present if spec.get("present") else True)
+    triggered = (not absent_hits) and len(present_hits) >= min_present
     matched = {"present_hits": present_hits, "absent_hits": absent_hits}
     # User-facing verdicts: what happened, in words a human reads once and
     # never has to decode. The raw needles stay in matched_json for debugging.

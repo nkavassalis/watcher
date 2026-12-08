@@ -55,7 +55,10 @@ def _prompt(url: str, intent: str, digest: str, feedback: str | None) -> list[di
         "Needles must be short literal strings that appear (or would appear) on "
         "the page — prefer stable machine signals from json-ld (e.g. "
         "schema.org/InStock, schema.org/OutOfStock) over marketing prose. "
-        "absent needles must not match when the condition IS met. "
+        "present must have at least one needle. absent needles must not match "
+        "when the condition IS met, and when it is NOT met at least one of them "
+        "must be on the page right now. Never pick strings that only occur "
+        "inside <script> code. "
         "The name should identify the thing being watched (product/page title) "
         "plus the intent — not the raw URL."
     )
@@ -108,9 +111,25 @@ def build_spec_ex(cfg: dict, url: str, intent: str, html: str):
             feedback = f"invalid spec: {err}"
             continue
         spec = evaluate.normalize_spec(raw)
-        verdict = evaluate.evaluate(spec, html, None)["status"] == "changed"
+        ev = evaluate.evaluate(spec, html, None)
+        verdict = ev["status"] == "changed"
         if not isinstance(current_met, bool):
             feedback = "missing or non-boolean current_met"
+            continue
+        code_only = (evaluate.code_only_hits(spec, html)
+                     if spec["mode"] == "condition" else [])
+        if code_only:
+            feedback = (f"needle(s) {code_only} appear only inside the page's "
+                        "JavaScript/CSS (e.g. theme translation strings that are "
+                        "there whatever the state) — use visible text or json-ld")
+            continue
+        if (verdict == current_met and not verdict and spec["mode"] == "condition"
+                and spec["absent"] and not ev["matched"]["absent_hits"]):
+            # agreement on "not met" proves nothing if none of the not-yet
+            # signals is on the page: the detector would be blind on day one
+            feedback = ("you say the condition is NOT met, but none of your absent "
+                        "needles appears on the page right now — pick absent "
+                        "needles that are visibly present on THIS page")
             continue
         if verdict == current_met:
             return spec, suggested, None, False
