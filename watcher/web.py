@@ -190,15 +190,33 @@ def create_app(db_path: str, config_path: str | None = None,
             fields["status"] = st
         c = conn()
         try:
-            if not dbmod.get_watch(c, watch_id):
+            current = dbmod.get_watch(c, watch_id)
+            if not current:
                 return jsonify(error="not found"), 404
+            # the edit sheet always sends url+intent: only a REAL change re-fits
+            # (renaming or retiming a watch must not throw its detector away)
+            refit = any(k in fields and fields[k] != current[k]
+                        for k in ("url", "intent"))
+            if refit and "status" in fields:
+                return jsonify(error="cannot change status while editing url/intent"
+                                     " (the watch re-fits first)"), 400
+            resume_to = fields.get("status")
+            if resume_to == "ready":
+                if current["status"] in ("pending", "refitting"):
+                    return jsonify(error=f"watch is {current['status']}; it resumes "
+                                         "by itself once the detector is fitted"), 409
+                if not current["spec_json"]:
+                    # nothing to resume WITH: fit a detector instead
+                    fields.pop("status")
+                    refit = True
             watch = dbmod.update_watch(c, watch_id, fields)
-            if "url" in fields or "intent" in fields:
+            if refit:
                 # the spec was fitted to the old page/intent: re-onboard
                 watch = dbmod.set_spec(c, watch_id, None, "pending", None)
                 dbmod.schedule_next(c, watch_id, 0)
-            elif fields.get("status") == "ready":
+            elif resume_to == "ready":
                 dbmod.schedule_next(c, watch_id, 0)   # resume: check now
+                watch = dbmod.get_watch(c, watch_id)
             return jsonify(watch=watch), 200
         finally:
             c.close()

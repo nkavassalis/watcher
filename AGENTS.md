@@ -209,8 +209,13 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
     `esc()`. `test_ui_contract.py` — wire it, never weaken it.
 11. Email is edge-triggered for condition specs. `test_change_triggers_once_email_on_transition`
 12. Editing url/intent always resets the watch to `pending` (spec was fitted
-    to the old page). `test_update_fields_and_reonboard_trigger`,
-    `test_edit_watch_sheet` (browser tier)
+    to the old page) — but only a REAL change does: the edit sheet always
+    sends both fields, and a rename/retime must keep the detector. A new
+    detector starts a new hash baseline (`set_spec(clear_baseline=True)` on
+    onboarding success). Resuming a watch with no spec re-fits it; resuming
+    a pending/refitting watch is a 409. `test_update_fields_and_reonboard_trigger`,
+    `test_edit_sheet_save_without_url_change_keeps_detector`,
+    `test_onboard_success_resets_hash_baseline`, `test_edit_watch_sheet` (browser tier)
 13. Check verdicts read as sentences (`not yet — still shows: …`,
     `yes — found: …`); raw needles stay in `matched_json`, never in the row
     text alone. (review — `test_ui_real` asserts the labelled row)

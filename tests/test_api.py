@@ -232,3 +232,54 @@ def test_errors_under_api_are_json(client):
               client.get("/api/watches/999/checks")):
         assert r.status_code >= 400
         assert r.is_json and "error" in r.get_json()
+
+
+# ---- edit semantics: only a REAL url/intent change re-fits --------------------
+
+def _ready(app, wid, spec=None):
+    c = dbmod.connect(app.config["DB_PATH"])
+    dbmod.set_spec(c, wid, json.dumps(spec or {"mode": "hash"}), "ready")
+    c.close()
+
+
+def test_edit_sheet_save_without_url_change_keeps_detector(client, app):
+    """The edit sheet always sends url+intent; renaming/retiming must not
+    throw the fitted detector away (invariant 14)."""
+    w = _add(client).get_json()["watch"]
+    _ready(app, w["id"])
+    r = client.put(f"/api/watches/{w['id']}", json={
+        "name": "Renamed", "url": w["url"], "intent": w["intent"],
+        "interval_minutes": 60, "notify_email": True})
+    up = r.get_json()["watch"]
+    assert r.status_code == 200 and up["status"] == "ready"
+    assert up["spec_json"] is not None and up["name"] == "Renamed"
+    r = client.put(f"/api/watches/{w['id']}", json={
+        "url": w["url"], "intent": "a different thing to watch for"})
+    assert r.get_json()["watch"]["status"] == "pending"
+
+
+def test_url_edit_cannot_be_combined_with_status(client, app):
+    w = _add(client).get_json()["watch"]
+    _ready(app, w["id"])
+    r = client.put(f"/api/watches/{w['id']}",
+                   json={"url": "https://other.example/", "status": "paused"})
+    assert r.status_code == 400
+    assert client.get("/api/watches").get_json()["watches"][0]["status"] == "ready"
+
+
+def test_resume_without_detector_refits_instead(client, app):
+    w = _add(client).get_json()["watch"]                 # pending, no spec
+    client.put(f"/api/watches/{w['id']}", json={"status": "paused"})
+    r = client.put(f"/api/watches/{w['id']}", json={"status": "ready"})
+    assert r.status_code == 200 and r.get_json()["watch"]["status"] == "pending"
+
+
+def test_resume_refused_while_fitting(client, app):
+    w = _add(client).get_json()["watch"]                 # pending
+    r = client.put(f"/api/watches/{w['id']}", json={"status": "ready"})
+    assert r.status_code == 409
+    c = dbmod.connect(app.config["DB_PATH"])
+    dbmod.set_spec(c, w["id"], json.dumps({"mode": "hash"}), "refitting")
+    c.close()
+    assert client.put(f"/api/watches/{w['id']}",
+                      json={"status": "ready"}).status_code == 409

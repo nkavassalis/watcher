@@ -164,7 +164,10 @@ def onboard(cfg: dict, conn, watch: dict) -> dict:
     dbmod.record_check(conn, watch["id"], "ok", rung=result.rung,
                        detail="detector re-fitted; watching" if refit
                        else "detector fitted; watching")
-    updated = dbmod.set_spec(conn, watch["id"], json.dumps(spec), "ready", None)
+    # a new detector starts a new baseline (url edits, re-fits, a condition ->
+    # hash switch): never diff the page against an old spec's fingerprint
+    updated = dbmod.set_spec(conn, watch["id"], json.dumps(spec), "ready", None,
+                             clear_baseline=True)
     if refit:
         needles = (f"present={spec['present']} absent={spec['absent']}"
                    if spec["mode"] == "condition" else "mode=hash")

@@ -163,12 +163,17 @@ def delete_watch(conn: sqlite3.Connection, watch_id: int) -> bool:
 
 
 def set_spec(conn: sqlite3.Connection, watch_id: int, spec_json: str | None,
-             status: str, error: str | None = None) -> dict | None:
-    """Onboarding outcome: ready with a spec, or needs_review with the reason."""
+             status: str, error: str | None = None, *,
+             clear_baseline: bool = False) -> dict | None:
+    """Onboarding outcome: ready with a spec, or needs_review with the reason.
+    clear_baseline drops the hash-mode fingerprint: a freshly fitted detector
+    must not compare the page against a fingerprint taken of a different url
+    (or under a different spec) — that read as an instant false "changed"."""
     conn.execute(
-        "UPDATE watches SET spec_json=?, status=?, onboard_error=?, updated_at=?"
+        "UPDATE watches SET spec_json=?, status=?, onboard_error=?, updated_at=?,"
+        " baseline_hash=CASE WHEN ? THEN NULL ELSE baseline_hash END"
         " WHERE id=?",
-        (spec_json, status, error, now_iso(), watch_id))
+        (spec_json, status, error, now_iso(), int(clear_baseline), watch_id))
     conn.commit()
     return get_watch(conn, watch_id)
 

@@ -185,3 +185,18 @@ def test_onboard_llm_failure_needs_review(conn, monkeypatch):
     up = onboard.onboard({"llm": {"max_html_chars": 4000}}, conn,
                          dbmod.get_watch(conn, w["id"]))
     assert up["status"] == "needs_review" and "unreachable" in up["onboard_error"]
+
+
+def test_onboard_success_resets_hash_baseline(conn, monkeypatch):
+    """A url edit / re-fit fits a NEW detector: the old page's fingerprint
+    must not survive, or the first poll is a false 'changed' email."""
+    w = dbmod.create_watch(conn, "https://x.example/p", "any change", 1440, 1)
+    conn.execute("UPDATE watches SET baseline_hash='old-page-fingerprint' WHERE id=?",
+                 (w["id"],))
+    conn.commit()
+    _fake_fetch(monkeypatch, FetchResult(url="u", status="ok", code=200,
+                                         text=STOCK_HTML, rung=0))
+    _script_llm(monkeypatch, [GOOD_SPEC])
+    up = onboard.onboard({"llm": {"max_html_chars": 4000}}, conn,
+                         dbmod.get_watch(conn, w["id"]))
+    assert up["status"] == "ready" and up["baseline_hash"] is None
