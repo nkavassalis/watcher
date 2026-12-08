@@ -66,12 +66,12 @@ bind, `/api/health` ok, graination watch onboarded + polled.
 ## How to run the tests
 
 ```bash
-.venv/bin/python -m pytest              # hermetic tier: 133 pass, 1 skip (theme)
+.venv/bin/python -m pytest              # hermetic tier: 138 pass, 1 skip (theme)
 .venv/bin/python -m pytest -m ui        # browser tier: 8 pass; needs port 8177 free
 .venv/bin/ruff check .                  # clean
 ```
 
-Current state (2026-12-08): 133 hermetic + 8 browser tests, all passing on
+Current state (2026-12-08): 138 hermetic + 8 browser tests, all passing on
 Python 3.12.3 / Flask 3.1 / Playwright 1.63 (pinned). The ui tier boots the
 real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 — no third party is contacted by either tier.
@@ -127,7 +127,13 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 - **A flaky LLM reply is retryable, not fatal** (scar 2026-11-15: vLLM once
   returned empty content and the watch went needs_review on one hiccup):
   `build_spec` turns an `LLMError` into feedback for attempt 2, and
-  `llm.chat` falls back to `reasoning_content` when `content` is empty.
+  `llm.chat` falls back to `reasoning_content`/`reasoning` when `content` is
+  empty. **But empty replies from a thinking model are usually NOT flakes**
+  (scar 2026-12-08: michikake "failed cross-check" twice — `finish_reason:
+  length`, 1200/1200 tokens all reasoning, zero answer; deterministic, the
+  retry could never save it): `llm.max_tokens` (default 4000; the live box
+  runs 8000) sizes the budget, and budget-exhausted-without-answer raises a
+  named `LLMError` instead of the generic empty-reply one.
 - **Self-healing detectors (two-strike staleness → auto re-fit).** A condition
   spec carrying `absent` needles that finds NEITHER present nor absent on the
   page is *blind* — the site redesigned around it. One blind poll of a real
@@ -218,7 +224,7 @@ real app subprocess plus a **local stub shop and local stub OpenAI endpoint**
 | field | value |
 |---|---|
 | endpoint | self-hosted vLLM, OpenAI-compatible (URL lives in gitignored config.json — never in this repo) |
-| model id / publisher | served id `qwen3.8-flash-next` (open weights) as of 2026-11-15 |
+| model id / publisher | served id `qwen3.8-flash-next` (open weights) as of 2026-11-15 — **a thinking model**: it burns the reply budget on reasoning first, so `llm.max_tokens` matters (default 4000, live 8000); vLLM returns the chain of thought under `reasoning` |
 | tools it is allowed | text-in/text-out only. Rung-4 rescue: click-a-seen-text / wait / give_up via `browser.rescue`'s allowlist — no type/submit/navigate exists to ask for |
 | probed | not run through `model-probe.py` (the app never gives it bash/browser-cloud tools; the rescue gate is the defense) |
 | authored code | this project was written by a coding agent; treat AI-authored code under the usual secret-scan gate |

@@ -39,6 +39,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Thinking models could never onboard certain pages.** A reply budget of
+  1200 tokens, all of which qwen3.8-flash-next spent on its chain of thought
+  (`finish_reason: length`, zero answer) — the watch died with a misleading
+  "flaky reply" error, deterministically, on every attempt. `llm.max_tokens`
+  (default 4000) now sizes the budget, budget-exhausted-without-answer
+  raises a named error that says exactly that, and `llm.chat` also reads the
+  vLLM `reasoning` key when `content` is empty.
 - **JS-rendered pages watched a static skeleton.** A 200 whose HTML is big
   but whose visible text is ~nothing (client-side-rendered shell) stopped the
   fetch ladder at rung 0, so a hash watch on a Canada Post tracking page

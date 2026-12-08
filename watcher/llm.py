@@ -53,24 +53,37 @@ def resolve_model(cfg: dict) -> str:
 
 
 def chat(cfg: dict, messages: list[dict], *, temperature: float = 0.0,
-         max_tokens: int = 1200) -> str:
+         max_tokens: int | None = None) -> str:
     llm = cfg["llm"]
     base = llm["base_url"].rstrip("/")
+    # thinking models spend the whole budget on their chain of thought and
+    # then hit the cap with an EMPTY answer (scar 2026-12-08: qwen3.8-flash-
+    # next burned exactly 1200/1200 reasoning tokens on the michikake onboarding
+    # and "failed cross-check" twice — deterministically, not a flake)
+    budget = max_tokens or llm.get("max_tokens") or 4000
     payload = {
         "model": resolve_model(cfg),
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": max_tokens,
+        "max_tokens": budget,
     }
     data = _post(base + "/chat/completions", payload, llm.get("api_key", ""),
                  llm.get("timeout_seconds", 90))
     try:
-        return data["choices"][0]["message"]["content"] or \
-            data["choices"][0]["message"].get("reasoning_content") or ""
-        # reasoning-style backends sometimes leave content empty and put the
-        # whole reply in reasoning_content; chat_json still extracts the JSON
+        choice = data["choices"][0]
+        msg = choice["message"]
     except (KeyError, IndexError, TypeError) as e:
         raise LLMError(f"malformed chat response: {str(data)[:300]}") from e
+    # reasoning-style backends leave content empty and put the reply in
+    # reasoning_content (OpenAI-compat) or reasoning (vLLM parser shape);
+    # chat_json extracts the JSON from whichever carried it
+    text = (msg.get("content") or msg.get("reasoning_content")
+            or msg.get("reasoning") or "")
+    if not text.strip() and choice.get("finish_reason") == "length":
+        raise LLMError(
+            f"model exhausted the {budget}-token budget while thinking without "
+            "answering — raise llm.max_tokens (thinking models need headroom)")
+    return text
 
 
 _JSON_RE = re.compile(r"\{.*\}", re.S)

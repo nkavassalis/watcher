@@ -88,8 +88,9 @@ built-in defaults, with these environment variables as overrides:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `llm.base_url` | `http://127.0.0.1:8000/v1` | OpenAI-compatible endpoint (onboarding only) |
+| `llm.base_url` | `http://127.0.0.1:8000/v1` | OpenAI-compatible endpoint (onboarding + rare re-fits only) |
 | `llm.model` | `""` (first served) | model id for chat + onboarding |
+| `llm.max_tokens` | `4000` | reply budget — **thinking models spend it on reasoning first**; if onboarding fails with "exhausted the budget while thinking", raise this (e.g. 8000) |
 | `llm.api_key` | `""` | sent as bearer if set; **file/env only, never UI-editable, and a key supplied via the environment is never written back to disk** |
 | `email.enabled` | `false` | send Gmail notifications on trigger |
 | `email.to` | `""` | recipient |

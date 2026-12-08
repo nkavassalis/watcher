@@ -18,6 +18,7 @@ DEFAULTS: dict = {
         "api_key": "",
         "timeout_seconds": 90,
         "max_html_chars": 24000,                    # page text budget sent to the model
+        "max_tokens": 4000,                         # reply budget — thinking models burn it on reasoning first
     },
     "email": {
         "enabled": False,
@@ -85,7 +86,7 @@ def load(path: str | None = None) -> dict:
 def save(path: str, cfg: dict) -> None:
     """Persist the editable subset of config (used by the settings UI)."""
     editable = {
-        "llm": {k: cfg["llm"].get(k) for k in ("base_url", "model", "api_key", "timeout_seconds", "max_html_chars")},
+        "llm": {k: cfg["llm"].get(k) for k in ("base_url", "model", "api_key", "timeout_seconds", "max_html_chars", "max_tokens")},
         "email": {k: cfg["email"].get(k) for k in ("enabled", "to", "from_addr", "from_name", "gmail_dir")},
         "scheduler": {k: cfg["scheduler"].get(k) for k in ("default_interval_minutes", "min_interval_minutes")},
     }
